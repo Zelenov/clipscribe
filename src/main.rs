@@ -920,9 +920,9 @@ fn describe_one_moment(
         }
         Err(e) => {
             eprintln!("error: {}: {e}", video.display());
-            // A bad answer is still billed: say so, like the batch loop does.
-            if let Error::BadAnswer { usage, .. } = &e {
-                print_usage(*usage, model);
+            // A bad or declined answer is still billed: say so, like the batch loop does.
+            if let Some(usage) = e.billed() {
+                print_usage(usage, model);
             }
             ExitCode::FAILURE
         }
@@ -1543,8 +1543,8 @@ impl Status {
                     .finish_video(id, &name, 0.0, &Outcome::Skipped(why))
             }
             ClipOutcome::Failed(e) => {
-                if let Error::BadAnswer { usage, .. } = e {
-                    self.batch.add_cost(model.cost_usd(*usage));
+                if let Some(usage) = e.billed() {
+                    self.batch.add_cost(model.cost_usd(usage));
                 }
                 // A rejected key or an empty balance, which would fail every video left the
                 // same way, is said once at the end (`Stop::Job`).

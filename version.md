@@ -1,4 +1,4 @@
-# 0.20.0
+# 0.21.0
 ## Added
 - Stories, markers and pauses (#63). In `MomentsMode::Important` (the default) the segments are
   the clip's stories: the shortest stretches that each tell a coherent story and could be posted
@@ -22,6 +22,26 @@
 - Clips described in `important` mode before are described again once (`--resume` cache key
   `moments=stories`), since their answers have no markers. Clips cached in `full` mode keep their
   entry and have no pauses (`null`) until described again with `--force`.
+
+# 0.20.0
+## Added
+- A clip the AI will not describe for what it shows fails with `Error::Declined { why, usage }`
+  saying why (`Declined::Sexual`, `Refused` or `Blocked`); it is not retried, and a folder run
+  goes on to the next clip. Sexual content is never described.
+- A clip whose every frame is one flat colour and that has no subtitles fails with `Error::Blank`
+  without being sent, so it costs nothing.
+- `Error::billed()`: what a failed clip was still billed for.
+
+## Changed
+- Library: `Error` has new variants `Blank` and `Declined`, and `AiError` has `Blocked`; add arms
+  where you match them exhaustively. frename: `ai_reason` (`AiError::Blocked`), `failure_reason`
+  (`Blank`, `Declined`) and the batch result (`Blank`, and `Declined` recording its `usage` like
+  `BadAnswer`).
+- Every request with frames asks for a new required `explicit` answer field (`schema_for`,
+  `combined_schema_for`, `moment_schema`); code that builds its own request should check
+  `answer_declined(&response)` before parsing.
+- Descriptions cached by an earlier version are still served from the cache; use `--force` (or
+  `RunOptions::force`) to check them again.
 
 # 0.19.1
 ## Fixed

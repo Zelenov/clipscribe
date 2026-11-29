@@ -581,6 +581,33 @@ impl Clip {
     }
 }
 
+/// The luma spread (standard deviation, 0–255) below which a frame is one flat colour: JPEG
+/// noise on a black or solid frame stays well under it, while a dark but real scene (night,
+/// a dim room) has edges and texture well above it.
+const BLANK_LUMA_SPREAD: f64 = 4.0;
+
+/// Whether every frame is one flat colour — a black, white or blank picture with nothing to
+/// describe. A frame that cannot be decoded is not blank (the request decides about it).
+pub(crate) fn all_blank(frames: &[Frame]) -> bool {
+    !frames.is_empty()
+        && frames.iter().all(|frame| {
+            image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg)
+                .is_ok_and(|image| luma_spread(&image.to_luma8()) < BLANK_LUMA_SPREAD)
+        })
+}
+
+/// The standard deviation of a greyscale picture's pixel values.
+fn luma_spread(image: &image::GrayImage) -> f64 {
+    let n = image.pixels().len().max(1) as f64;
+    let mean = image.pixels().map(|p| f64::from(p[0])).sum::<f64>() / n;
+    let variance = image
+        .pixels()
+        .map(|p| (f64::from(p[0]) - mean).powi(2))
+        .sum::<f64>()
+        / n;
+    variance.sqrt()
+}
+
 /// A small grid of average luma values (Rec. 601 weights), cheap to compare between frames: how
 /// much the picture changed between two candidates is [`describe::select_key_frames`]'s job, on
 /// the byte differences of what this returns.
@@ -1579,5 +1606,110 @@ mod tests {
             );
         }
         assert!(with.cue_moments.contains(&Some(CueMoment::Pause)));
+    }
+
+    fn jpeg_frame(time_s: f64, image: image::RgbImage) -> Frame {
+        Frame {
+            time_s,
+            jpeg: to_jpeg(image).expect("jpeg"),
+        }
+    }
+
+    #[test]
+    fn black_and_solid_frames_are_blank() {
+        let black = jpeg_frame(0.0, image::RgbImage::new(64, 36));
+        let grey = jpeg_frame(
+            2.0,
+            image::RgbImage::from_pixel(64, 36, image::Rgb([90, 90, 90])),
+        );
+        assert!(all_blank(&[black.clone(), grey]));
+        assert!(all_blank(&[black]));
+        assert!(!all_blank(&[]), "no frames is unreadable, not blank");
+    }
+
+    #[test]
+    fn one_frame_with_a_picture_makes_the_clip_not_blank() {
+        let black = jpeg_frame(0.0, image::RgbImage::new(64, 36));
+        // A dark scene: nearly black, with one dim shape in it.
+        let mut dark = image::RgbImage::new(64, 36);
+        for (x, y, p) in dark.enumerate_pixels_mut() {
+            if (20..40).contains(&x) && (10..26).contains(&y) {
+                *p = image::Rgb([40, 40, 40]);
+            }
+        }
+        assert!(!all_blank(&[black.clone(), jpeg_frame(2.0, dark)]));
+        let not_a_jpeg = Frame {
+            time_s: 4.0,
+            jpeg: b"not a jpeg".to_vec(),
+        };
+        assert!(!all_blank(&[black, not_a_jpeg]));
+    }
+
+    #[test]
+    fn an_empty_file_is_unreadable() {
+        let dir = std::env::temp_dir().join(format!("clipscribe-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").expect("write");
+        assert!(Clip::open(&empty, OPEN_TIMEOUT).is_err());
+        assert_eq!(clip_duration_s(&empty), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real footage is never taken for a blank clip.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_ci_clip_is_blank() {
+        for path in ci_clips() {
+            let clip = Clip::open(&path, OPEN_TIMEOUT).expect("open");
+            let duration = clip.duration_s().expect("duration");
+            let frames = clip
+                .sample(
+                    duration,
+                    FrameSampling::KeyFrames,
+                    &AtomicBool::new(false),
+                    |_, _| {},
+                )
+                .expect("sample")
+                .expect("not cancelled");
+            assert!(!all_blank(&frames), "{}", path.display());
+        }
+    }
+
+    /// A damaged clip (here: cut off halfway, as an interrupted download or copy leaves it)
+    /// gives the frames it still has, or a reason it is unreadable: never a hang or a panic.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clip_cut_off_halfway_gives_its_frames_or_a_reason() {
+        let dir = std::env::temp_dir().join(format!("clipscribe-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for path in ci_clips() {
+            let bytes = std::fs::read(&path).expect("read");
+            let cut = dir.join(path.file_name().expect("name"));
+            std::fs::write(&cut, &bytes[..bytes.len() / 2]).expect("write");
+            let started = std::time::Instant::now();
+            match Clip::open(&cut, OPEN_TIMEOUT) {
+                Err(reason) => assert!(!reason.is_empty()),
+                Ok(clip) => {
+                    let duration = clip.duration_s().unwrap_or(10.0);
+                    match clip.sample(
+                        duration,
+                        FrameSampling::KeyFrames,
+                        &AtomicBool::new(false),
+                        |_, _| {},
+                    ) {
+                        Ok(frames) => assert!(frames.is_some(), "not cancelled"),
+                        Err(reason) => assert!(!reason.is_empty()),
+                    }
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{}: {:?}",
+                cut.display(),
+                started.elapsed()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

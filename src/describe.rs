@@ -852,7 +852,27 @@ pub struct Frame {
     pub jpeg: Vec<u8>,
 }
 
-/// The JSON schema of an answer in [`MomentsMode::Full`]: `summary` and `segments`.
+/// What every request with frames asks about explicit content, before what to leave empty when
+/// there is some: the answer's `explicit` field, read by [`answer_declined`]. A clip with sexual
+/// content is not described, and the caller learns why ([`crate::Declined::Sexual`]) instead of
+/// getting a watered-down description or an unexplained refusal.
+pub(crate) const EXPLICIT_INSTRUCTION: &str =
+    "Set explicit to true when any frame shows sexual activity or pornographic nudity (a \
+     swimsuit, a beach, a kiss, art or a medical context is not explicit), otherwise false; \
+     when it is true,";
+
+/// Why an answer declines the clip for what it shows, or `None` when it does not: the model
+/// set `explicit` ([`crate::Declined::Sexual`]), or it or the provider's safety classifier
+/// refused (`stop_reason` `"refusal"`, [`crate::Declined::Refused`]). [`crate::describe`] checks
+/// it before parsing the answer: a declined answer may have no summary at all.
+pub fn answer_declined(response: &AiResponse) -> Option<crate::Declined> {
+    if response.json["explicit"].as_bool() == Some(true) {
+        return Some(crate::Declined::Sexual);
+    }
+    (response.stop_reason == "refusal").then_some(crate::Declined::Refused)
+}
+
+/// The JSON schema of an answer in [`MomentsMode::Full`]: `summary`, `segments` and `explicit`.
 pub fn schema() -> Value {
     schema_for(MomentsMode::Full)
 }
@@ -880,9 +900,10 @@ pub fn schema_for(moments: MomentsMode) -> Value {
                     "additionalProperties": false
                 }
             },
-            "lang": {"type": "string"}
+            "lang": {"type": "string"},
+            "explicit": {"type": "boolean"}
         },
-        "required": ["summary", "segments", "lang"],
+        "required": ["summary", "segments", "lang", "explicit"],
         "additionalProperties": false
     });
     if moments == MomentsMode::Important {
@@ -1070,7 +1091,8 @@ pub fn build_request(
         "You describe a video clip for a video editor who has not watched it. It is {} long. \
          You get frames sampled from it, each preceded by its time as t=m:ss{}.\n\
          {moments_instruction} {TITLE_INSTRUCTION}\n\
-         Stay factual: describe only what is seen and said. Do not guess who people are.\n{}",
+         Stay factual: describe only what is seen and said. Do not guess who people are.\n\
+         {EXPLICIT_INSTRUCTION} leave the summary and the segments empty.\n{}",
         format_time(duration_s),
         if has_subtitles {
             ", and the clip's subtitles, which may be inaccurate"
@@ -1778,9 +1800,10 @@ mod tests {
         assert!(!instructions.contains("coherent story"));
     }
 
-    /// `Full` exists so a caller can keep exactly today's request; pinned with an exact string
+    /// `Full` exists so a caller can keep today's request; pinned with an exact string
     /// comparison (not `.contains`) so a future edit to the shared preamble can't silently
-    /// reword it, as an earlier draft of this mode did.
+    /// reword it, as an earlier draft of this mode did. The one deliberate change since: the
+    /// explicit-content sentence every request with frames carries (`EXPLICIT_INSTRUCTION`).
     #[test]
     fn full_mode_is_the_original_wording_plus_titles() {
         let request = build_request(
@@ -1806,8 +1829,19 @@ mod tests {
              phrase with no full stop. Set lang to the ISO 639-1 code of the language you write \
              in.\n\
              Stay factual: describe only what is seen and said. Do not guess who people are.\n\
+             Set explicit to true when any frame shows sexual activity or pornographic nudity \
+             (a swimsuit, a beach, a kiss, art or a medical context is not explicit), otherwise \
+             false; when it is true, leave the summary and the segments empty.\n\
              Write in English."
         );
+        for moments in [MomentsMode::Full, MomentsMode::Important] {
+            let schema = schema_for(moments);
+            assert_eq!(schema["properties"]["explicit"]["type"], "boolean");
+            assert!(schema["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!("explicit")));
+        }
     }
 
     #[test]

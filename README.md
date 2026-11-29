@@ -92,9 +92,15 @@ println!("${:.4}", options.model.cost_usd(described.usage));
 `ass::load_for(video)` reads a `.ass` / `.ssa` next to the video the same way, as plain text.
 
 Everything blocks: call it from a worker thread. `describe` fails with `Error::Cancelled`,
-`Unreadable`, `TooLong`, `InstructionsTooLong`, `Ai(AiError)` (rejected key, no credit, limits,
-network, timeout) or `BadAnswer` (billed, but not usable). `estimate_usage` and
-`Model::cost_usd` price a clip before sending it; `frames::clip_duration_s` reads its length.
+`Unreadable` (damaged or empty file), `Blank` (every frame one flat colour and no subtitles;
+nothing sent), `TooLong`, `InstructionsTooLong`, `Ai(AiError)` (rejected key, no credit, limits,
+network, timeout), `BadAnswer` (billed, but not usable) or `Declined { why, usage }`: the clip
+shows sexual content (`Declined::Sexual`, never described), the model refused it (`Refused`) or
+the provider's safety system blocked it (`Blocked`); `why.reason()` says which in words.
+`Error::billed()` is what a failed clip still cost. The model is told not to guess who people
+are, so famous people are not named from their faces; film clips are described like any other
+footage. `estimate_usage` and `Model::cost_usd` price a clip before
+sending it; `frames::clip_duration_s` reads its length.
 
 Every entry of `MODELS` carries its `Provider` (`Anthropic`, `OpenAi` or `Gemini`);
 `options.api_key` is read against whichever provider `options.model` belongs to, so switching to
