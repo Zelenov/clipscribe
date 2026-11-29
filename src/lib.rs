@@ -1037,6 +1037,24 @@ mod tests {
             Err(e) => panic!("answer: {e:?}"),
         };
         eprintln!("live stories: {:#?}", described.description);
+        // Which frames were sent: they differ between platforms' decoders, and the stories
+        // depend on them.
+        let dir = std::env::temp_dir().join(format!("clipscribe-live-{}", std::process::id()));
+        if dump_clip_frames(
+            &path,
+            &dir,
+            FrameSampling::KeyFrames,
+            &AtomicBool::new(false),
+        )
+        .is_ok()
+        {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if let Ok(json) = std::fs::read_to_string(entry.path().join("frames.json")) {
+                    eprintln!("live stories, frames sent: {json}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         let d = &described.description;
         for (start_s, end_s) in [(0.0, 12.0), (12.0, 20.0), (20.0, 28.0)] {
             assert!(
