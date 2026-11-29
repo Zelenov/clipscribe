@@ -1017,7 +1017,8 @@ pub fn build_request(
         MomentsMode::Important => format!(
             "Answer with a one-sentence summary of the whole clip.\n\
              Then the stories, as segments (at most {}; start_s and end_s in seconds, inside \
-             0–{:.0}). A story is the shortest stretch of the clip that tells a coherent story \
+             0–{:.0}; every time in the answer is a number of seconds, never m.ss: the frame \
+             t=1:05 is 65). A story is the shortest stretch of the clip that tells a coherent story \
              on its own: it has a beginning and an end, and could be cut out and posted as a \
              short vertical video by itself. Judge it on both the pictures and what is said: is \
              what is said enough for a story, and does it flow? Stories may overlap, and they do \
@@ -1025,9 +1026,11 @@ pub fn build_request(
              covers the whole montage (its shots are markers, below). A stretch with no speech \
              and nothing happening inside a story does not end it: the editor can cut it out. A \
              story longer than about three minutes is cut short at a sensible point. Footage \
-             joined from unrelated clips gives one story per clip, starting and ending where that \
-             clip does. When the whole clip is one story, the summary says it and there are no \
-             segments: never a segment that covers the whole clip. Each segment says what its \
+             joined from unrelated clips (a cut to a different place, subject or kind of picture) \
+             gives one story per clip, starting and ending where that clip does, even when one \
+             summary can describe them all together: such footage is never one story. Only when \
+             the whole clip is one continuous story does the summary say it, with no segments: \
+             never a segment that covers the whole clip. Each segment says what its \
              story is in one short sentence with the key details (place, action, people, objects, \
              on-screen text), which the summary does not just repeat.\n\
              Then the markers (at most {}): the beats the stories are made of, each a point in \
@@ -1750,6 +1753,8 @@ mod tests {
             panic!("instructions first");
         };
         assert!(instructions.contains("A fast montage of many short shots is one story"));
+        assert!(instructions.contains("such footage is never one story"));
+        assert!(instructions.contains("never m.ss"));
         assert!(instructions.contains("never gets a marker"));
         assert!(
             instructions.contains("the shortest stretch of the clip that tells a coherent story")
