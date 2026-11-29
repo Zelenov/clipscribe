@@ -13,7 +13,7 @@ says what is wrong.
 | Film or TV clip | Described like any footage. | no special handling |
 | Sexual content | The model sets the answer's required `explicit` field and leaves the description empty. The result is `Error::Declined { why: Declined::Sexual }`. | `EXPLICIT_INSTRUCTION`, `answer_declined` |
 | Anything else the model or a safety classifier refuses | Anthropic sends HTTP 200 with `stop_reason: "refusal"` (often with no content). OpenAI sends a `refusal` field or `finish_reason: "content_filter"`. Gemini sends `promptFeedback.blockReason` or a `SAFETY`-type `finishReason`. All become `Declined::Refused`. | `answer_declined` |
-| Provider blocks the request outright | Anthropic: 400 "Output blocked by content filtering policy". OpenAI: 400 `content_policy_violation` ("not allowed by our safety system"). Gemini: a 400 naming its content policy. All become `AiError::Declined`, then `Declined::Blocked`. These are not retried. | `provider::is_policy_block` |
+| Provider blocks the request outright | Anthropic: 400 "Output blocked by content filtering policy". OpenAI: 400 `content_policy_violation` ("not allowed by our safety system"). Gemini: a 400 naming its content policy. All become `AiError::Blocked`, then `Declined::Blocked`. These are not retried. | `provider::is_policy_block` |
 
 Why a schema field as well as the stop reason: with structured outputs the model may write a
 valid answer whose summary is a polite refusal, or a toned-down description of explicit footage.

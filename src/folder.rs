@@ -545,8 +545,7 @@ mod run {
     /// answer that came back but could not be read at all ([`crate::AiError::BadAnswer`]), count
     /// the whole bound as spent (either may have been billed, for an amount the error does not
     /// carry); an answer read but unusable or declining the clip ([`Error::BadAnswer`],
-    /// [`Error::Declined`]) counts its real usage; any other
-    /// failure spends nothing.
+    /// [`Error::Declined`]) counts its real usage; any other failure spends nothing.
     ///
     /// [`crate::describe`] and [`crate::describe_with_tags`] are this with a budget without a
     /// cap: one clip is always asked for the same way.
@@ -858,8 +857,9 @@ mod run {
                                         record.clip.usage;
                                 }
                                 ClipOutcome::Failed(e) if e.billed().is_some() => {
-                                    *usage.lock().unwrap_or_else(|e| e.into_inner()) +=
-                                        e.billed().unwrap_or_default();
+                                    if let Some(billed) = e.billed() {
+                                        *usage.lock().unwrap_or_else(|e| e.into_inner()) += billed;
+                                    }
                                 }
                                 ClipOutcome::Failed(Error::Cancelled) => stop(Stop::Cancelled),
                                 ClipOutcome::Failed(Error::Ai(e)) => {
@@ -1807,7 +1807,7 @@ mod tests {
                     "end_turn",
                 ),
                 answer(serde_json::Value::Null, "refusal"),
-                Err(crate::AiError::Declined(
+                Err(crate::AiError::Blocked(
                     "Output blocked by content filtering policy".to_string(),
                 )),
             ]));

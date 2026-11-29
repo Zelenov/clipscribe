@@ -216,9 +216,7 @@ fn classify(
                 .or(retry_after)
                 .unwrap_or(rate_limit_wait),
         ),
-        400 if provider::is_policy_block(&message) => {
-            Attempt::Done(Err(AiError::Declined(message)))
-        }
+        400 if provider::is_policy_block(&message) => Attempt::Done(Err(AiError::Blocked(message))),
         500 | 502 | 503 | 504 => Attempt::Retry(format!("HTTP {status}: {message}")),
         _ => Attempt::Done(Err(AiError::Rejected(message))),
     }
@@ -442,7 +440,7 @@ mod tests {
     fn a_400_naming_the_content_policy_is_declined_not_retried() {
         let body = r#"{"error":{"code":400,"message":"The request was blocked because it violates the content policy.","status":"INVALID_ARGUMENT"}}"#;
         let (result, n) = complete(vec![http("400 Bad Request", "", body)]);
-        assert!(matches!(result, Err(AiError::Declined(_))), "{result:?}");
+        assert!(matches!(result, Err(AiError::Blocked(_))), "{result:?}");
         assert_eq!(n, 1, "not sent again");
         let other = r#"{"error":{"code":400,"message":"Invalid JSON payload received.","status":"INVALID_ARGUMENT"}}"#;
         let (result, _) = complete(vec![http("400 Bad Request", "", other)]);

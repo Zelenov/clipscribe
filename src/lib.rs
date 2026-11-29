@@ -190,7 +190,8 @@ pub enum Error {
     /// subtitles: there is nothing to describe. Found before any request: nothing was billed.
     Blank,
     /// The clip was not described because of what it shows; see [`Declined`]. `usage` is what
-    /// the request was billed for (zero when the provider blocked it before answering).
+    /// the answer was billed for; it is zero for [`Declined::Blocked`], which got no answer, so
+    /// count cost with [`Error::billed`].
     Declined { why: Declined, usage: AiUsage },
 }
 
@@ -211,16 +212,12 @@ pub enum Declined {
 }
 
 impl Declined {
-    /// Why, in the words the failed list shows.
-    pub fn reason(&self) -> String {
+    /// Why, in the words the failed list shows (English; translate by matching the variant).
+    pub fn reason(&self) -> &'static str {
         match self {
-            Self::Sexual => "Not described: the clip shows sexual content".to_string(),
-            Self::Refused => {
-                "Not described: the AI declined this clip under its usage policy".to_string()
-            }
-            Self::Blocked(_) => {
-                "Not described: the AI provider's safety system blocked this clip".to_string()
-            }
+            Self::Sexual => "not described: the clip shows sexual content",
+            Self::Refused => "not described: the AI declined this clip under its usage policy",
+            Self::Blocked(_) => "not described: the AI provider's safety system blocked this clip",
         }
     }
 }
@@ -243,9 +240,9 @@ impl std::fmt::Display for Error {
                 "the instructions are {chars} characters, longer than the {max} limit; shorten them"
             ),
             Self::Blank => f.write_str(
-                "the video is blank (every frame is one flat colour) and has no subtitles:                  nothing to describe",
+                "the video is blank (every frame is one flat colour) and has no subtitles: nothing to describe",
             ),
-            Self::Declined { why, .. } => f.write_str(&why.reason()),
+            Self::Declined { why, .. } => f.write_str(why.reason()),
         }
     }
 }
@@ -274,7 +271,7 @@ impl Error {
 pub(crate) fn ai_error(error: AiError) -> Error {
     match error {
         AiError::Cancelled => Error::Cancelled,
-        AiError::Declined(message) => {
+        AiError::Blocked(message) => {
             // Not in the error's text (that says only "blocked"): the provider's own words are
             // how a misread 400 would be found.
             log::warn!("ai: request blocked by the provider's safety system: {message}");
@@ -503,8 +500,9 @@ pub fn describe_with_tags(
 /// [`describe_with_tags`]): no video is read, so this works without the `frames` feature, from
 /// `description` and `duration_s` alone. Cheaper than [`describe_with_tags`], but blind to
 /// anything `description`'s summary and segments left out. `cancel` is checked while waiting for
-/// the answer. Like `describe`, a bad answer is still billed: [`Error::BadAnswer`] carries the
-/// usage so the caller can still account for it.
+/// the answer. Like `describe`, a bad or declined answer is still billed: [`Error::BadAnswer`]
+/// and [`Error::Declined`] carry the usage (see [`Error::billed`]) so the caller can still
+/// account for it.
 pub fn suggest_tags(
     description: &Description,
     duration_s: f64,
@@ -762,7 +760,7 @@ mod tests {
 
     #[test]
     fn a_safety_block_is_a_declined_clip_with_nothing_billed() {
-        let error = ai_error(AiError::Declined(
+        let error = ai_error(AiError::Blocked(
             "Output blocked by content filtering policy".to_string(),
         ));
         assert_eq!(
@@ -785,9 +783,9 @@ mod tests {
             Declined::Refused.reason(),
             Declined::Blocked("x".to_string()).reason(),
         ];
-        assert!(reasons[0].contains("sexual content"));
-        assert!(reasons[1].contains("usage policy"));
-        assert!(reasons[2].contains("safety system"));
+        assert_eq!(reasons[0], "not described: the clip shows sexual content");
+        assert!(reasons[1].starts_with("not described: ") && reasons[1].contains("usage policy"));
+        assert!(reasons[2].starts_with("not described: ") && reasons[2].contains("safety system"));
         assert!(
             !reasons[2].contains('x'),
             "the provider's message is for the log"
@@ -801,7 +799,10 @@ mod tests {
         };
         assert_eq!(billed.billed().map(|u| u.input_tokens), Some(5));
         assert_eq!(Error::Blank.billed(), None);
-        assert!(Error::Blank.to_string().contains("blank"));
+        assert_eq!(
+            Error::Blank.to_string(),
+            "the video is blank (every frame is one flat colour) and has no subtitles: nothing to describe"
+        );
     }
 
     /// Whether this process holds `path` open (Linux: its open file descriptors).

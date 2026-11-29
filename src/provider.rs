@@ -144,8 +144,10 @@ pub enum AiError {
     BadAnswer(String),
     /// The provider's safety system blocked the request or its answer (a content policy, not
     /// the request's shape); the provider's own message. Not retried: the same frames would be
-    /// blocked again. [`crate::describe`] reports it as [`crate::Error::Declined`].
-    Declined(String),
+    /// blocked again. [`crate::describe`] reports it as [`crate::Error::Declined`] with
+    /// [`crate::Declined::Blocked`]. A refusal is not this: it is an answer, with stop reason
+    /// `refusal`.
+    Blocked(String),
     /// The job was cancelled during a wait.
     Cancelled,
 }
@@ -161,7 +163,7 @@ impl AiError {
             Self::Timeout => "No answer in time".to_string(),
             Self::Rejected(message) => message.clone(),
             Self::BadAnswer(_) => "The answer could not be read".to_string(),
-            Self::Declined(_) => {
+            Self::Blocked(_) => {
                 "The provider's safety system blocked the request (content policy)".to_string()
             }
             Self::Cancelled => "Cancelled".to_string(),

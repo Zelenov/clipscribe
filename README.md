@@ -86,8 +86,9 @@ nothing sent), `TooLong`, `InstructionsTooLong`, `Ai(AiError)` (rejected key, no
 network, timeout), `BadAnswer` (billed, but not usable) or `Declined { why, usage }`: the clip
 shows sexual content (`Declined::Sexual`, never described), the model refused it (`Refused`) or
 the provider's safety system blocked it (`Blocked`); `why.reason()` says which in words.
-`Error::billed()` is what a failed clip still cost. Famous people are never named. Film clips are
-described like any other footage. `estimate_usage` and `Model::cost_usd` price a clip before
+`Error::billed()` is what a failed clip still cost. The model is told not to guess who people
+are, so famous people are not named from their faces; film clips are described like any other
+footage. `estimate_usage` and `Model::cost_usd` price a clip before
 sending it; `frames::clip_duration_s` reads its length.
 
 Every entry of `MODELS` carries its `Provider` (`Anthropic`, `OpenAi` or `Gemini`);

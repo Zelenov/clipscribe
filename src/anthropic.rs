@@ -181,9 +181,7 @@ fn classify(
             AiError::OutOfCredit(Provider::Anthropic.label().to_string()),
         )),
         400 if is_limit(&message) => Attempt::Done(Err(AiError::LimitReached(message))),
-        400 if provider::is_policy_block(&message) => {
-            Attempt::Done(Err(AiError::Declined(message)))
-        }
+        400 if provider::is_policy_block(&message) => Attempt::Done(Err(AiError::Blocked(message))),
         429 => Attempt::RateLimited(retry_after.unwrap_or(rate_limit_wait)),
         500 | 502 | 503 | 529 => Attempt::Retry(format!("HTTP {status}: {message}")),
         _ => Attempt::Done(Err(AiError::Rejected(message))),
@@ -477,12 +475,12 @@ mod tests {
         let (result, n) = complete(vec![http("400 Bad Request", "", body), ok()]);
         assert_eq!(
             result,
-            Err(AiError::Declined(
+            Err(AiError::Blocked(
                 "Output blocked by content filtering policy".to_string()
             ))
         );
         assert_eq!(n, 1, "not sent again");
-        assert!(AiError::Declined(String::new()).stops_job().is_none());
+        assert!(AiError::Blocked(String::new()).stops_job().is_none());
     }
 
     /// A safety classifier or the model itself declining is a normal 200 with
