@@ -8,3 +8,6 @@ tests/clips/Short.Travel.Health.Views.file_example_WEBM_480_900KB.webm
 tests/clips/rotated-90.mp4
 # shots-edit.mp4: a 10 s edit with a dissolve and two cuts (see detect_shots_finds_the_cuts_and_the_dissolve_of_an_edit).
 tests/clips/shots-edit.mp4
+# black.mp4: 4 s of one flat black colour, for the blank-clip tests (not in the list above: it
+# has no picture to decode into frames worth checking). Made with
+# ffmpeg -f lavfi -i color=c=black:s=160x90:d=4:r=10 -c:v libx264 -pix_fmt yuv420p -an tests/clips/black.mp4

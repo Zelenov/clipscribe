@@ -142,6 +142,12 @@ pub enum AiError {
     Rejected(String),
     /// The answer could not be read.
     BadAnswer(String),
+    /// The provider's safety system blocked the request or its answer (a content policy, not
+    /// the request's shape); the provider's own message. Not retried: the same frames would be
+    /// blocked again. [`crate::describe`] reports it as [`crate::Error::Declined`] with
+    /// [`crate::Declined::Blocked`]. A refusal is not this: it is an answer, with stop reason
+    /// `refusal`.
+    Blocked(String),
     /// The job was cancelled during a wait.
     Cancelled,
 }
@@ -157,6 +163,9 @@ impl AiError {
             Self::Timeout => "No answer in time".to_string(),
             Self::Rejected(message) => message.clone(),
             Self::BadAnswer(_) => "The answer could not be read".to_string(),
+            Self::Blocked(_) => {
+                "The provider's safety system blocked the request (content policy)".to_string()
+            }
             Self::Cancelled => "Cancelled".to_string(),
         }
     }
@@ -184,6 +193,23 @@ pub enum RetryReason {
     RateLimit,
     /// A temporary failure: the provider was overloaded or failed, or the network did.
     Temporary,
+}
+
+/// Whether an error message from a provider says its safety system blocked the content
+/// (Anthropic: "Output blocked by content filtering policy"; OpenAI: "… not allowed by our safety
+/// system", code `content_policy_violation`), as opposed to a request it could not take.
+pub(crate) fn is_policy_block(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "content filtering",
+        "content policy",
+        "content_policy",
+        "usage policy",
+        "usage policies",
+        "safety system",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
 }
 
 /// Something that answers [`AiRequest`]s. Blocking: runs on a worker thread. `cancel` is
@@ -328,6 +354,27 @@ pub(crate) fn retry_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_content_policy_message_is_a_policy_block() {
+        for blocked in [
+            "Output blocked by content filtering policy",
+            "Your input image may contain content that is not allowed by our safety system.",
+            "The request was blocked because it violates the content policy.",
+            "This request violates our usage policies.",
+        ] {
+            assert!(is_policy_block(blocked), "{blocked}");
+        }
+        for other in [
+            "messages: field required",
+            "image too large",
+            "prompt is too long: 250000 tokens > 200000 maximum",
+            "Invalid JSON payload received.",
+            "max_tokens: must be at most 64000",
+        ] {
+            assert!(!is_policy_block(other), "{other}");
+        }
+    }
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
