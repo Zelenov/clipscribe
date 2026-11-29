@@ -175,9 +175,10 @@ pub enum FrameSampling {
 /// How many moments (segments) a description gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MomentsMode {
-    /// Only moments that stand out: none at all for a static or uniform clip (the summary is
-    /// enough then), one per clearly different part of the clip otherwise. `max_segments` stays
-    /// an upper bound, never a target to fill.
+    /// Stories and their beats: the segments are the stretches that each tell a coherent story
+    /// on their own and could be posted as a short video by themselves (none when the whole clip
+    /// is one story: the summary says it), and [`Description::markers`] are the beats inside
+    /// them. `max_segments` stays an upper bound, never a target to fill.
     #[default]
     Important,
     /// Today's behaviour before this mode existed: the model is asked to cover the whole clip in
@@ -303,9 +304,43 @@ pub struct Segment {
     pub description: String,
 }
 
+/// A beat of a story: one scene or subject at a point in time, on the frame that makes the best
+/// screenshot of it. Only [`MomentsMode::Important`] gives markers. Not the description file's
+/// [`crate::describe_file::Marker`], which holds any part or moment of the file (a marker becomes
+/// one of its point moments).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Marker {
+    /// Where it is, in seconds: the time of one of the frames the description was made from.
+    pub time_s: f64,
+    /// A marker name, as [`Segment::title`].
+    pub title: String,
+    /// One short sentence; empty when the title says it all.
+    pub description: String,
+}
+
+/// A stretch with no speech and nothing new on screen, which an editor can cut out to make a
+/// story tighter. Measured from the subtitles and the frames, never asked of the model: between
+/// two subtitle lines, where every picture read stays within a few grey levels of the first in
+/// every part of the frame. A pause never spans more than 2 s between two pictures read, or a
+/// cut, so long clips (fewer pictures read: over about 8 minutes with key frames, over 2 minutes
+/// with [`FrameSampling::Interval`]) find fewer pauses or none: fewer pauses, never wrong ones.
+/// [`FrameSampling::Shots`] reads too few pictures per shot, so it does not look for pauses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pause {
+    /// Seconds: the first still picture read.
+    pub start_s: f64,
+    /// Seconds: the last still picture read.
+    pub end_s: f64,
+}
+
 /// What a clip shows: a one-line summary, its segments in order and, when the clip has a lead-in
 /// or lead-out around the part worth keeping, that main range.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// In [`MomentsMode::Important`] the segments are the clip's stories: each the shortest stretch
+/// that tells a coherent story on its own and could be posted as a short video by itself; they
+/// may overlap, and a story that is the whole clip is left to the summary. The markers are the
+/// beats inside them.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Description {
     pub summary: String,
     pub segments: Vec<Segment>,
@@ -315,6 +350,14 @@ pub struct Description {
     /// The language the summary, titles and descriptions are written in, as the model reports
     /// it (an ISO 639-1 code such as `en`); `None` when it gave none or something else.
     pub lang: Option<String>,
+    /// The beats of the stories, in time order: one per scene or subject, one per distinct shot
+    /// of a fast montage, never on a transition. Always empty in [`MomentsMode::Full`].
+    pub markers: Vec<Marker>,
+    /// The pauses, in time order. `None` when they were not looked for: a clip without
+    /// subtitles (silence cannot be told from speech without them), or an answer read on its own
+    /// ([`parse_answer`]) rather than by [`crate::describe`]. `Some(vec![])`: looked for, none
+    /// found.
+    pub pauses: Option<Vec<Pause>>,
 }
 
 /// Where to take frames in a clip `duration_s` long: one every 2 s, at most 60 (a longer clip
@@ -835,9 +878,9 @@ pub fn schema() -> Value {
 }
 
 /// The JSON schema of an answer for `moments`. [`MomentsMode::Important`] adds `main` (a list of
-/// at most one range: the suggested In/Out, empty when the whole clip is usable) and
-/// `distinct_parts` (whether the clip is clearly made of different parts, which the segments
-/// then list); both are required and never optional, so strict schemas (OpenAI) accept them.
+/// at most one range: the suggested In/Out, empty when the whole clip is usable) and `markers`
+/// (the beats: `t_s`, `title`, `description`); both are required and never optional, so strict
+/// schemas (OpenAI) accept them.
 pub fn schema_for(moments: MomentsMode) -> Value {
     let mut schema = json!({
         "type": "object",
@@ -876,10 +919,22 @@ pub fn schema_for(moments: MomentsMode) -> Value {
                 "additionalProperties": false
             }
         });
-        schema["properties"]["distinct_parts"] = json!({"type": "boolean"});
+        schema["properties"]["markers"] = json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "t_s": {"type": "number"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"}
+                },
+                "required": ["t_s", "title", "description"],
+                "additionalProperties": false
+            }
+        });
         if let Some(required) = schema["required"].as_array_mut() {
             required.push(json!("main"));
-            required.push(json!("distinct_parts"));
+            required.push(json!("markers"));
         }
     }
     schema
@@ -981,28 +1036,44 @@ pub fn build_request(
     let has_subtitles = !subtitles.is_empty();
     let moments_instruction = match moments {
         MomentsMode::Important => format!(
-            "Answer with a one-sentence summary of the whole clip. Then, at most {} segments \
-             (start_s and end_s in seconds, inside 0–{:.0}) for whatever is worth a video \
-             editor's attention on its own, in one short sentence each with the key details \
-             (place, action, camera, people, objects, on-screen text). An empty list is the \
-             right answer when nothing stands out: a static shot, someone talking to camera, or \
-             walking while talking, with nothing changing. Sometimes the important part is the \
-             whole clip: the summary says so, and there are no segments. A small or vague \
-             change is not a segment. Add a segment for a stretch that clearly stands out from \
-             the rest of the clip (an event, a different activity, something unexpected). \
-             Segments must not tile the clip from start to end: set distinct_parts to true only \
-             when the clip is really made of clearly different parts (a different place, look, \
-             shot type or activity) and the segments are those parts — the editor needs the cut \
-             points — otherwise false. The summary and the segments must not repeat each other: \
-             a segment says only what the summary does not, and the summary does not re-list the \
-             segments. Never a segment that covers the whole clip. Finally, main: when the clip \
-             has a lead-in or lead-out around the one part an editor would keep (setting up, \
-             walking into position, lowering the camera), a list with that one part's start_s and \
-             end_s, the suggested In and Out; an empty list when the whole clip is usable. \
-             The segments do not fill in the rest of the clip around main or cut main into its \
-             parts: they are only the moments that stand out, inside main or outside it.",
+            "Answer with a one-sentence summary of the whole clip.\n\
+             Then the stories, as segments (at most {}; start_s and end_s in seconds, inside \
+             0–{:.0}; every time in the answer is a number of seconds, never m.ss: the frame \
+             t=1:05 is 65). A story is the shortest stretch of the clip that tells a coherent story \
+             on its own: it has a beginning and an end, and could be cut out and posted as a \
+             short vertical video by itself. Judge it on both the pictures and what is said: is \
+             what is said enough for a story, and does it flow? Stories may overlap, and they do \
+             not have to cover the clip. A fast montage of many short shots is one story that \
+             covers the whole montage (its shots are markers, below). A stretch with no speech \
+             and nothing happening inside a story does not end it: the editor can cut it out. A \
+             story longer than about three minutes is cut short at a sensible point. Footage \
+             joined from unrelated clips (a cut to a different place, subject or kind of picture) \
+             gives one story per clip, starting and ending where that clip does, even when one \
+             summary can describe them all together: such footage is never one story. List every \
+             story as a segment, never an empty list: a clip that is one continuous story gets \
+             that one story, from where it starts to where it ends. Each segment says what its \
+             story is in one short sentence with the key details (place, action, people, objects, \
+             on-screen text), which the summary does not just repeat.\n\
+             Then the markers (at most {}): the beats the stories are made of, each a point in \
+             time (t_s) \
+             with a title (the same rule as a segment's, below) and one short sentence. One \
+             marker per scene or subject (a story about an elephant and a hedgehog has one for \
+             each animal; \"here is my food\" has one for \
+             the food, maybe one for the face); in a fast montage, one per distinct shot. A \
+             transition (a blur, wipe, fade or effect) never gets a marker. Put each marker at \
+             the frame shown to you that would make the best screenshot of that beat, where it is \
+             most present and most detailed (often near the middle of it, not always: on a city \
+             view where birds take off, where the birds fill the sky), never on a transition. \
+             Every story has at least one marker, and markers also go where there are no \
+             segments.\n\
+             Finally, main: when the clip has a lead-in or lead-out around the one part an \
+             editor would keep (setting up, walking into position, lowering the camera), a list \
+             with that one part's start_s and end_s, the suggested In and Out; an empty list \
+             when the whole clip is usable. A story that is that same part is not a segment: \
+             main says it.",
             max_segments(duration_s),
             duration_s,
+            max_markers(frames.len()),
         ),
         // The original wording (before this mode existed); only the title and language sentence
         // that every request ends its answer instructions with comes after it.
@@ -1058,12 +1129,11 @@ pub fn build_request(
 /// Read an answer about a clip `duration_s` long. Segments outside the clip, empty or
 /// backwards are dropped, the rest sorted; an answer the model did not finish or with an
 /// empty summary is an error with the reason for the failed list. In [`MomentsMode::Important`],
-/// a segment covering almost the whole clip is dropped (that is the summary's job) and adjacent
-/// segments whose descriptions say the same thing are merged — signs the model tiled the
-/// timeline instead of picking out what matters; a segment the summary already says is dropped;
-/// the main range is read; and segments that together cover almost the whole clip (counting the
-/// main range) or almost the whole main range are dropped unless the answer says the clip is
-/// made of clearly different parts. [`MomentsMode::Full`] skips all of that.
+/// adjacent segments whose descriptions say the same thing are merged; a story covering almost
+/// the whole clip is dropped (that is the summary's job), and so is one the summary already says
+/// or one that is the main range; the main range and the markers are read. [`MomentsMode::Full`]
+/// skips all of that. Pauses are not in an answer: they stay `None` here ([`crate::describe`]
+/// measures them).
 pub fn parse_answer(
     response: &AiResponse,
     duration_s: f64,
@@ -1108,25 +1178,20 @@ pub fn parse_answer(
         })
         .unwrap_or_default();
     segments.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    let mut main = None;
+    let mut markers = Vec::new();
     if moments == MomentsMode::Important {
-        // Merge first: two tiles that individually pass the whole-clip check can merge into one
-        // that would not, so the check must see the merged result, never the other way round.
+        // Merge first: two neighbours that individually pass the whole-clip check can merge
+        // into one that would not, so the check must see the merged result.
         segments = merge_same_description(segments);
         segments.retain(|s| (s.end_s - s.start_s) < WHOLE_CLIP_FRACTION * duration_s);
-    }
-    let mut main = None;
-    if moments == MomentsMode::Important {
         segments.retain(|s| !repeats_summary(&s.description, summary));
         main = parse_main(&response.json["main"], duration_s);
-        // A clip with one part worth keeping is not made of distinct parts: with a main range,
-        // `distinct_parts` does not excuse tiling.
-        let distinct_parts =
-            main.is_none() && response.json["distinct_parts"].as_bool().unwrap_or(false);
-        if !distinct_parts && tiles(&segments, main, duration_s) {
-            // Ranges that tile the clip (or the main range) without saying it is made of
-            // different parts are the summary, or the main range, said again.
-            segments.clear();
+        if let Some(main) = main {
+            // A story that is the main range is the main range said again.
+            segments.retain(|s| !same_range(s.start_s, s.end_s, main.start_s, main.end_s));
         }
+        markers = parse_markers(&response.json["markers"], duration_s);
     }
     segments.truncate(max_segments(duration_s));
     Ok(Description {
@@ -1134,7 +1199,212 @@ pub fn parse_answer(
         segments,
         main,
         lang: parse_lang(&response.json["lang"]),
+        markers,
+        pauses: None,
     })
+}
+
+/// At most this many markers in an answer: each costs 40–80 output tokens, and the answer must
+/// fit the smallest `max_answer_tokens` (4 000) with the summary and up to 12 segments, in any
+/// language.
+pub const MAX_MARKERS: usize = 20;
+
+/// The most markers a clip sent with `frames` frames gets: [`MAX_MARKERS`], or one per frame.
+fn max_markers(frames: usize) -> usize {
+    frames.clamp(1, MAX_MARKERS)
+}
+
+/// Markers closer together than this are one marker: the first is kept.
+const MARKER_MIN_GAP_S: f64 = 0.5;
+
+/// The markers of an answer about a clip `duration_s` long, in time order: those outside the
+/// clip or with neither title nor description dropped, a time a little past the end (the last
+/// frame's time rounded up) moved to the end, one per [`MARKER_MIN_GAP_S`], at most
+/// [`MAX_MARKERS`].
+fn parse_markers(value: &Value, duration_s: f64) -> Vec<Marker> {
+    let mut markers: Vec<Marker> = value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let time_s = item["t_s"].as_f64()?;
+                    if !(0.0..duration_s + 1.0).contains(&time_s) {
+                        return None;
+                    }
+                    let title = item["title"].as_str().unwrap_or_default().trim();
+                    let description = item["description"].as_str().unwrap_or_default().trim();
+                    if title.is_empty() && description.is_empty() {
+                        return None;
+                    }
+                    let title = marker_title(title, description);
+                    Some(Marker {
+                        time_s: time_s.min(duration_s),
+                        description: if description == title {
+                            String::new()
+                        } else {
+                            description.to_string()
+                        },
+                        title,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Stable: of two markers at the same time, the model's first stays first and is kept.
+    markers.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    markers.dedup_by(|later, kept| later.time_s - kept.time_s < MARKER_MIN_GAP_S);
+    markers.truncate(MAX_MARKERS);
+    markers
+}
+
+/// Move every marker of `description` to a frame it was made from (`frame_times`): the model
+/// can only judge a frame it saw, so a time between two frames is a guess. Each frame is sent
+/// labelled with its time in whole seconds (`t=0:04` for 4.57 s, see [`format_time`]), and the
+/// model answers with that label's number, so a marker at a whole second goes to the nearest
+/// frame with the same label; one with decimals, or with no frame of its label, goes to the
+/// nearest frame of all. Two markers that land on the
+/// same frame become one, the first kept.
+#[cfg(feature = "frames")]
+pub(crate) fn snap_markers(description: &mut Description, frame_times: &[f64]) {
+    if frame_times.is_empty() {
+        return;
+    }
+    let label = |t: f64| format_time(t);
+    for marker in &mut description.markers {
+        let t = marker.time_s;
+        let nearest = |times: &mut dyn Iterator<Item = f64>| {
+            times.min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+        };
+        // Only a whole second is a label; a time with decimals (from a shot's start or end in
+        // the frame's label, see `label_shots`) is a time of its own.
+        let whole = (t - t.round()).abs() < 0.05;
+        let labelled = nearest(
+            &mut frame_times
+                .iter()
+                .copied()
+                .filter(|f| whole && label(*f) == label(t)),
+        );
+        marker.time_s = labelled
+            .or_else(|| nearest(&mut frame_times.iter().copied()))
+            .unwrap_or(t);
+    }
+    description
+        .markers
+        .sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    description
+        .markers
+        .dedup_by(|later, kept| later.time_s == kept.time_s);
+}
+
+/// Whether two ranges are the same stretch: their overlap is at least [`WHOLE_CLIP_FRACTION`] of
+/// the time either covers.
+fn same_range(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> bool {
+    let overlap = a_end.min(b_end) - a_start.max(b_start);
+    let union = a_end.max(b_end) - a_start.min(b_start);
+    union > 0.0 && overlap >= WHOLE_CLIP_FRACTION * union
+}
+
+/// No speech within this many seconds of a subtitle line: lines are timed by hand or by speech
+/// recognition, and neither is exact to the frame.
+#[cfg(feature = "frames")]
+const SPEECH_MARGIN_S: f64 = 0.25;
+
+/// The shortest pause worth cutting, in seconds.
+#[cfg(feature = "frames")]
+const MIN_PAUSE_S: f64 = 1.5;
+
+/// How much any one cell of a picture's fingerprint (an 8×8 grid of average luma, 0–255) may
+/// differ from the first picture of a pause and still show nothing new. Every cell, not their
+/// mean: slow motion in a small part of the frame hides in a mean. Measured on the test clips: a
+/// held frame changes its busiest cell by 0–1, the slowly turning Earth (small in a black frame,
+/// its mean change only 0.004 over 1.5 s) by 6–10 within 1.5 s, a zoom or a cut by 20 to 180.
+#[cfg(feature = "frames")]
+const STILL_CELL_DIFF: u8 = 4;
+
+/// The longest gap between two pictures a pause may span, in seconds: what happens between two
+/// pictures further apart is not known (someone can walk through), so they end a pause. One
+/// every 2 s is `--frames interval` on a clip up to two minutes; key frames read one every
+/// 0.5 s on clips up to two minutes and less often on longer ones, so a long clip finds fewer
+/// pauses, never wrong ones.
+#[cfg(feature = "frames")]
+const MAX_PROBE_GAP_S: f64 = 2.05;
+
+/// The pauses of a clip `duration_s` long with `cues` (its subtitles): the stretches with no
+/// speech (between lines, [`SPEECH_MARGIN_S`] away from each) where the picture shows nothing new
+/// (every one of `probes`, the fingerprints of the pictures read from the clip, in time order,
+/// within [`STILL_CELL_DIFF`] of the stretch's first picture in every cell), at least
+/// [`MIN_PAUSE_S`] long. A pause runs from the first still picture to the last one, never past
+/// either; two neighbouring pictures more than [`MAX_PROBE_GAP_S`] apart, or with one of `cuts`
+/// (shot changes, seconds) between them, end it. `None` without cues: silence cannot be told
+/// from untranscribed speech, so an empty list of cues means "not looked for".
+#[cfg(feature = "frames")]
+pub(crate) fn find_pauses(
+    probes: &[crate::FrameFingerprint],
+    cues: &[Cue],
+    cuts: &[f64],
+    duration_s: f64,
+) -> Option<Vec<Pause>> {
+    if cues.is_empty() {
+        return None;
+    }
+    let mut speech: Vec<(f64, f64)> = cues
+        .iter()
+        .map(|c| {
+            (
+                c.start.as_secs_f64() - SPEECH_MARGIN_S,
+                c.end.as_secs_f64() + SPEECH_MARGIN_S,
+            )
+        })
+        .collect();
+    speech.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut silences = Vec::new();
+    let mut from = 0.0_f64;
+    for (start, end) in speech {
+        if start > from {
+            silences.push((from, start.min(duration_s)));
+        }
+        from = from.max(end);
+    }
+    if from < duration_s {
+        silences.push((from, duration_s));
+    }
+    let mut pauses = Vec::new();
+    for (start, end) in silences {
+        if end - start < MIN_PAUSE_S {
+            continue;
+        }
+        let inside: Vec<&crate::FrameFingerprint> = probes
+            .iter()
+            .filter(|s| s.time_s >= start && s.time_s <= end)
+            .collect();
+        let mut first = 0;
+        for i in 1..=inside.len() {
+            let still = i < inside.len() && {
+                let (a, b) = (&inside[first].fingerprint, &inside[i].fingerprint);
+                let (before, now) = (inside[i - 1].time_s, inside[i].time_s);
+                // Fingerprints that cannot be compared are never still.
+                !a.is_empty()
+                    && a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| x.abs_diff(*y) <= STILL_CELL_DIFF)
+                    && now - before <= MAX_PROBE_GAP_S
+                    && !cuts.iter().any(|cut| *cut > before && *cut <= now)
+            };
+            if !still {
+                let (from, to) = (inside[first].time_s, inside[i - 1].time_s);
+                if to - from >= MIN_PAUSE_S {
+                    pauses.push(Pause {
+                        start_s: from,
+                        end_s: to,
+                    });
+                }
+                first = i;
+            }
+        }
+    }
+    Some(pauses)
 }
 
 /// What the request asks of every segment's title and of `lang`.
@@ -1206,36 +1476,6 @@ fn repeats_summary(description: &str, summary: &str) -> bool {
     let summary = summary.trim().to_lowercase();
     description == summary
         || (description.chars().count() >= MIN_REPEAT_CHARS && summary.contains(&description))
-}
-
-/// Whether `segments` (sorted by `start_s`) tile the timeline: together with the main range they
-/// cover almost the whole clip (the rest of the clip filled in around the main range), or they
-/// cover almost the whole main range (the main range cut into its parts).
-fn tiles(segments: &[Segment], main: Option<MainRange>, duration_s: f64) -> bool {
-    let covered = covered_s(segments, 0.0, duration_s);
-    let Some(main) = main else {
-        return covered >= WHOLE_CLIP_FRACTION * duration_s;
-    };
-    let main_s = main.end_s - main.start_s;
-    let in_main = covered_s(segments, main.start_s, main.end_s);
-    covered + main_s - in_main >= WHOLE_CLIP_FRACTION * duration_s
-        || in_main >= WHOLE_CLIP_FRACTION * main_s
-}
-
-/// Seconds between `from` and `to` covered by `segments` (sorted by `start_s`), overlaps counted
-/// once.
-fn covered_s(segments: &[Segment], from: f64, to: f64) -> f64 {
-    let mut total = 0.0;
-    let mut reached = from;
-    for s in segments {
-        let start = s.start_s.max(reached);
-        let end = s.end_s.min(to);
-        if end > start {
-            total += end - start;
-            reached = end;
-        }
-    }
-    total
 }
 
 /// The main range of an answer: the first valid entry of `main`, inside the clip, and not the
@@ -1518,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn important_mode_asks_for_only_what_stands_out_and_full_mode_asks_to_cover_the_clip() {
+    fn important_mode_asks_for_stories_and_full_mode_asks_to_cover_the_clip() {
         let frames = vec![Frame {
             time_s: 0.0,
             jpeg: vec![1],
@@ -1534,7 +1774,14 @@ mod tests {
         let AiContent::Text(instructions) = &important.content[0] else {
             panic!("instructions first");
         };
-        assert!(instructions.contains("An empty list is the right answer"));
+        assert!(instructions.contains("A fast montage of many short shots is one story"));
+        assert!(instructions.contains("such footage is never one story"));
+        assert!(instructions.contains("never an empty list"));
+        assert!(instructions.contains("never m.ss"));
+        assert!(instructions.contains("never gets a marker"));
+        assert!(
+            instructions.contains("the shortest stretch of the clip that tells a coherent story")
+        );
         assert!(!instructions.contains("Merge stretches where nothing changes"));
 
         let full = build_request(
@@ -1550,7 +1797,7 @@ mod tests {
         };
         assert!(instructions.contains("consecutive stretches"));
         assert!(instructions.contains("Merge stretches where nothing changes"));
-        assert!(!instructions.contains("An empty list is the right answer"));
+        assert!(!instructions.contains("coherent story"));
     }
 
     /// `Full` exists so a caller can keep today's request; pinned with an exact string
@@ -1656,10 +1903,9 @@ mod tests {
         assert_eq!(d.segments.len(), 1, "full mode keeps it");
     }
 
-    fn issue_example(distinct_parts: bool, main: Value) -> AiResponse {
+    fn issue_example(main: Value) -> AiResponse {
         response(
             json!({"summary": "A person poses in a red jacket and then walks away.",
-            "distinct_parts": distinct_parts,
             "main": main,
             "segments": [
                 {"start_s": 0.0, "end_s": 7.0, "description": "Jumping pose against the sky"},
@@ -1670,156 +1916,377 @@ mod tests {
         )
     }
 
+    /// The issue's test, as an answer: unrelated clips joined into one video come back as one
+    /// story each, even though together they cover the whole video.
     #[test]
-    fn ranges_that_tile_the_clip_without_distinct_parts_collapse_to_the_summary() {
-        let d = parse_answer(
-            &issue_example(false, json!([])),
-            37.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert!(d.segments.is_empty(), "{:?}", d.segments);
-        assert_eq!(d.main, None);
-    }
-
-    #[test]
-    fn tiling_ranges_are_kept_when_the_clip_is_made_of_distinct_parts() {
-        let d = parse_answer(
-            &issue_example(true, json!([])),
-            37.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert_eq!(d.segments.len(), 3);
-    }
-
-    #[test]
-    fn a_missing_distinct_parts_counts_as_false() {
-        let mut answer = issue_example(true, json!([]));
-        answer
-            .json
-            .as_object_mut()
-            .unwrap()
-            .remove("distinct_parts");
-        let d = parse_answer(&answer, 37.0, MomentsMode::Important).expect("description");
-        assert!(d.segments.is_empty());
-    }
-
-    #[test]
-    fn ranges_that_cover_less_than_the_clip_are_kept_without_distinct_parts() {
+    fn stories_of_joined_clips_are_kept_even_when_they_cover_the_whole_video() {
         let answer = response(
-            json!({"summary": "A person poses and walks away.", "distinct_parts": false,
-            "main": [], "segments": [
-                {"start_s": 0.0, "end_s": 7.0, "description": "Jumping pose against the sky"}
+            json!({"summary": "Three unrelated clips: the Earth, a fractal, a cell pattern.",
+            "main": [], "markers": [], "segments": [
+                {"start_s": 0.0, "end_s": 12.0, "description": "The night side of the Earth turns"},
+                {"start_s": 12.0, "end_s": 20.0, "description": "A colourful fractal zooms in"},
+                {"start_s": 20.0, "end_s": 28.0, "description": "Green cells flicker on blue"}
             ]}),
             "end_turn",
         );
-        let d = parse_answer(&answer, 37.0, MomentsMode::Important).expect("description");
-        assert_eq!(d.segments.len(), 1);
+        let d = parse_answer(&answer, 28.0, MomentsMode::Important).expect("description");
+        let spans: Vec<(f64, f64)> = d.segments.iter().map(|s| (s.start_s, s.end_s)).collect();
+        assert_eq!(spans, [(0.0, 12.0), (12.0, 20.0), (20.0, 28.0)]);
     }
 
-    fn with_main(distinct_parts: bool, main: [f64; 2], segments: &[[f64; 2]]) -> AiResponse {
-        let segments: Vec<Value> = segments
-            .iter()
-            .enumerate()
-            .map(|(i, [start_s, end_s])| {
-                json!({"start_s": start_s, "end_s": end_s,
-                    "description": format!("Moment number {i} of the clip")})
-            })
-            .collect();
-        response(
-            json!({"summary": "A man in a yellow hoodie talks to camera at night.",
-            "distinct_parts": distinct_parts,
-            "main": [{"start_s": main[0], "end_s": main[1]}],
-            "segments": segments}),
+    #[test]
+    fn overlapping_stories_are_kept() {
+        let d = parse_answer(&issue_example(json!([])), 37.0, MomentsMode::Important)
+            .expect("description");
+        assert_eq!(d.segments.len(), 3);
+        let answer = response(
+            json!({"summary": "A cook makes soup and serves it.", "main": [], "segments": [
+                {"start_s": 0.0, "end_s": 20.0, "description": "Chopping onions for the soup"},
+                {"start_s": 15.0, "end_s": 40.0, "description": "The soup is tasted and served"}
+            ]}),
             "end_turn",
-        )
-    }
-
-    #[test]
-    fn ranges_that_fill_the_clip_around_the_main_range_collapse_to_it() {
-        // Live answer (0:30 clip): main 0:00–0:22 and the rest of the clip as the one "moment".
-        let d = parse_answer(
-            &with_main(false, [0.0, 22.0], &[[22.0, 30.0]]),
-            30.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert!(d.segments.is_empty(), "{:?}", d.segments);
-        assert!(d.main.is_some(), "the main range stays");
-    }
-
-    #[test]
-    fn ranges_that_cut_the_main_range_into_parts_collapse_to_it() {
-        // Live answer (0:50 clip): main 0:02–0:46 cut into 0:02–0:22 and 0:26–0:46.
-        let d = parse_answer(
-            &with_main(false, [2.0, 46.0], &[[2.0, 22.0], [26.0, 46.0]]),
-            50.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert!(d.segments.is_empty(), "{:?}", d.segments);
-        assert!(d.main.is_some(), "the main range stays");
-    }
-
-    #[test]
-    fn standout_moments_next_to_a_main_range_are_kept() {
-        // Live answer (0:18 clip): main 0:01–0:16 with two moments inside it, most of it free.
-        let d = parse_answer(
-            &with_main(false, [1.0, 16.0], &[[3.0, 9.0], [13.0, 16.0]]),
-            18.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
+        );
+        let d = parse_answer(&answer, 60.0, MomentsMode::Important).expect("description");
         assert_eq!(d.segments.len(), 2);
-        // Just under the line either way: main plus moments cover 89 % of the clip, the moments
-        // 89 % of the main range.
-        let d = parse_answer(
-            &with_main(false, [0.0, 80.0], &[[80.0, 89.0]]),
-            100.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert_eq!(d.segments.len(), 1);
-        let d = parse_answer(
-            &with_main(false, [0.0, 80.0], &[[0.0, 71.0]]),
-            100.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert_eq!(d.segments.len(), 1);
     }
 
     #[test]
-    fn distinct_parts_does_not_excuse_tiling_when_there_is_a_main_range() {
-        // Live answer (0:30 clip): main 0:00–0:22, the rest as a moment, and distinct_parts true.
-        let d = parse_answer(
-            &with_main(true, [0.0, 22.0], &[[22.0, 30.0]]),
-            30.0,
-            MomentsMode::Important,
-        )
-        .expect("description");
-        assert!(d.segments.is_empty(), "{:?}", d.segments);
-        assert!(d.main.is_some());
+    fn a_story_that_is_the_main_range_is_dropped_and_the_others_stay() {
+        let answer = response(
+            json!({"summary": "A man talks to camera at night.",
+            "main": [{"start_s": 2.0, "end_s": 40.0}], "segments": [
+                {"start_s": 2.5, "end_s": 39.0, "description": "He explains the night market"},
+                {"start_s": 10.0, "end_s": 20.0, "description": "He buys a skewer from a stall"}
+            ]}),
+            "end_turn",
+        );
+        let d = parse_answer(&answer, 50.0, MomentsMode::Important).expect("description");
+        let names: Vec<&str> = d.segments.iter().map(|s| s.description.as_str()).collect();
+        assert_eq!(names, ["He buys a skewer from a stall"]);
+        assert!(d.main.is_some(), "the main range stays");
     }
 
     #[test]
-    fn full_mode_ignores_tiling_and_the_main_range() {
-        let d = parse_answer(
-            &issue_example(false, json!([{"start_s": 7.0, "end_s": 28.0}])),
-            37.0,
-            MomentsMode::Full,
-        )
-        .expect("description");
+    fn same_range_needs_nine_tenths_of_both_spans() {
+        assert!(same_range(0.0, 10.0, 0.0, 10.0));
+        assert!(same_range(0.5, 10.0, 0.0, 10.0));
+        assert!(
+            !same_range(0.0, 8.0, 0.0, 10.0),
+            "a story inside main, shorter"
+        );
+        assert!(!same_range(0.0, 10.0, 20.0, 30.0));
+    }
+
+    #[test]
+    fn markers_are_read_sorted_kept_inside_the_clip_and_one_per_half_second() {
+        let answer = response(
+            json!({"summary": "An elephant, then a hedgehog.", "main": [], "segments": [],
+            "markers": [
+                {"t_s": 12.0, "title": "Hedgehog", "description": "A hedgehog sniffs an apple."},
+                {"t_s": 3.0, "title": "Elephant.", "description": "An elephant sprays water."},
+                {"t_s": 3.2, "title": "Elephant again", "description": "Too close to the first."},
+                {"t_s": -1.0, "title": "Before", "description": "Before the clip."},
+                {"t_s": 40.0, "title": "After", "description": "Long after the clip."},
+                {"t_s": 20.6, "title": "Last frame", "description": "Last frame"},
+                {"t_s": 8.0, "title": " ", "description": " "}
+            ]}),
+            "end_turn",
+        );
+        let d = parse_answer(&answer, 20.0, MomentsMode::Important).expect("description");
+        let got: Vec<(f64, &str, &str)> = d
+            .markers
+            .iter()
+            .map(|m| (m.time_s, m.title.as_str(), m.description.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (3.0, "Elephant", "An elephant sprays water."),
+                (12.0, "Hedgehog", "A hedgehog sniffs an apple."),
+                // A little past the end is the end; a description that is the title is dropped.
+                (20.0, "Last frame", ""),
+            ]
+        );
+        assert_eq!(
+            d.pauses, None,
+            "pauses are measured, never read from an answer"
+        );
+    }
+
+    #[test]
+    fn a_marker_without_a_title_gets_one_from_its_description() {
+        let answer = response(
+            json!({"summary": "A street.", "main": [], "segments": [], "markers": [
+                {"t_s": 1.0, "title": "", "description": "A red tram passes the camera."}
+            ]}),
+            "end_turn",
+        );
+        let d = parse_answer(&answer, 10.0, MomentsMode::Important).expect("description");
+        assert_eq!(d.markers[0].title, "A red tram passes the");
+    }
+
+    #[test]
+    fn full_mode_ignores_the_main_range_and_the_markers() {
+        let mut answer = issue_example(json!([{"start_s": 7.0, "end_s": 28.0}]));
+        answer.json["markers"] = json!([{"t_s": 1.0, "title": "Pose", "description": "A pose."}]);
+        let d = parse_answer(&answer, 37.0, MomentsMode::Full).expect("description");
         assert_eq!(d.segments.len(), 3);
         assert_eq!(d.main, None);
+        assert!(d.markers.is_empty());
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn markers_snap_to_the_nearest_frame_and_merge_there() {
+        let mut d = Description {
+            summary: "x".to_string(),
+            markers: [0.9, 4.4, 4.6, 9.0]
+                .into_iter()
+                .map(|time_s| Marker {
+                    time_s,
+                    title: format!("at {time_s}"),
+                    description: String::new(),
+                })
+                .collect(),
+            ..Description::default()
+        };
+        snap_markers(&mut d, &[0.0, 2.0, 4.0, 6.0, 8.0]);
+        let got: Vec<(f64, &str)> = d
+            .markers
+            .iter()
+            .map(|m| (m.time_s, m.title.as_str()))
+            .collect();
+        assert_eq!(got, [(0.0, "at 0.9"), (4.0, "at 4.4"), (8.0, "at 9")]);
+    }
+
+    /// Frames are labelled to the whole second (`t=0:04` for 4.57 s) and the model answers with
+    /// the label: a marker at 3 and one at 4 are the frames labelled 0:03 and 0:04, not the frame
+    /// at 3.57 that is nearest to both numbers.
+    #[cfg(feature = "frames")]
+    #[test]
+    fn a_marker_goes_to_the_frame_with_its_label() {
+        let mut d = Description {
+            summary: "x".to_string(),
+            markers: [3.0, 4.0, 9.0]
+                .into_iter()
+                .map(|time_s| Marker {
+                    time_s,
+                    title: format!("at {time_s}"),
+                    description: String::new(),
+                })
+                .collect(),
+            ..Description::default()
+        };
+        snap_markers(&mut d, &[0.07, 3.57, 4.57, 6.57]);
+        let got: Vec<f64> = d.markers.iter().map(|m| m.time_s).collect();
+        // 9 has no frame labelled 0:09: the nearest frame of all.
+        assert_eq!(got, [3.57, 4.57, 6.57]);
+        // A time with decimals is not a label: 4.9 goes to the frame at 5.0, not to 4.05.
+        let mut d = Description {
+            summary: "x".to_string(),
+            markers: vec![Marker {
+                time_s: 4.9,
+                title: "Shot".to_string(),
+                description: String::new(),
+            }],
+            ..Description::default()
+        };
+        snap_markers(&mut d, &[4.05, 5.0]);
+        assert_eq!(d.markers[0].time_s, 5.0);
+    }
+
+    #[test]
+    fn markers_are_capped_in_the_request_and_the_answer() {
+        let frames: Vec<Frame> = (0..40)
+            .map(|i| Frame {
+                time_s: i as f64,
+                jpeg: vec![1],
+            })
+            .collect();
+        let request = build_request(
+            MODELS[0],
+            &frames,
+            &[],
+            40.0,
+            SummaryLanguage::English,
+            MomentsMode::Important,
+        );
+        let AiContent::Text(instructions) = &request.content[0] else {
+            panic!("instructions first");
+        };
+        assert!(instructions.contains("Then the markers (at most 20)"));
+        let few = build_request(
+            MODELS[0],
+            &frames[..3],
+            &[],
+            6.0,
+            SummaryLanguage::English,
+            MomentsMode::Important,
+        );
+        let AiContent::Text(instructions) = &few.content[0] else {
+            panic!("instructions first");
+        };
+        assert!(instructions.contains("Then the markers (at most 3)"));
+        let markers: Vec<Value> = (0..30)
+            .map(|i| json!({"t_s": i as f64, "title": format!("Beat {i}"), "description": ""}))
+            .collect();
+        let answer = response(
+            json!({"summary": "A montage.", "main": [], "segments": [], "markers": markers}),
+            "end_turn",
+        );
+        let d = parse_answer(&answer, 40.0, MomentsMode::Important).expect("description");
+        assert_eq!(d.markers.len(), MAX_MARKERS);
+    }
+
+    /// Fingerprints every half second from 0 to `end_s`: `still` holds one picture (all 100),
+    /// the rest changes by 0.04 every frame (a pan).
+    #[cfg(feature = "frames")]
+    fn half_seconds(end_s: f64, still: (f64, f64)) -> Vec<crate::FrameFingerprint> {
+        (0..=(end_s * 2.0) as usize)
+            .map(|i| {
+                let time_s = i as f64 / 2.0;
+                let value = if time_s >= still.0 && time_s <= still.1 {
+                    100
+                } else {
+                    (i * 10 % 250) as u8
+                };
+                crate::FrameFingerprint {
+                    time_s,
+                    fingerprint: vec![value; 64],
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "frames")]
+    fn line(start: f64, end: f64) -> Cue {
+        Cue {
+            start: std::time::Duration::from_secs_f64(start),
+            end: std::time::Duration::from_secs_f64(end),
+            text: "line".to_string(),
+        }
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn a_pause_is_silence_and_a_still_picture_together() {
+        // Held picture 8–12 s; speech 0–7.5 and 12.5–20: the pause is the held frames.
+        let samples = half_seconds(20.0, (8.0, 12.0));
+        let pauses = find_pauses(&samples, &[line(0.0, 7.5), line(12.5, 20.0)], &[], 20.0);
+        assert_eq!(
+            pauses,
+            Some(vec![Pause {
+                start_s: 8.0,
+                end_s: 12.0
+            }])
+        );
+        // The same picture under speech is no pause; silence over a moving picture neither.
+        assert_eq!(
+            find_pauses(&samples, &[line(0.0, 20.0)], &[], 20.0),
+            Some(vec![])
+        );
+        let moving = half_seconds(20.0, (-1.0, -1.0));
+        assert_eq!(
+            find_pauses(&moving, &[line(0.0, 7.5), line(12.5, 20.0)], &[], 20.0),
+            Some(vec![])
+        );
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn a_pause_ends_where_the_speech_starts_and_short_ones_are_dropped() {
+        // Held picture 2–15 s, a line at 9–10: two pauses, each cut back from the line.
+        let samples = half_seconds(20.0, (2.0, 15.0));
+        let pauses = find_pauses(&samples, &[line(9.0, 10.0)], &[], 20.0).expect("subtitles");
+        assert_eq!(
+            pauses,
+            [
+                Pause {
+                    start_s: 2.0,
+                    end_s: 8.5
+                },
+                Pause {
+                    start_s: 10.5,
+                    end_s: 15.0
+                }
+            ]
+        );
+        // Held 4–5 s only: shorter than a pause.
+        let samples = half_seconds(20.0, (4.0, 5.0));
+        assert_eq!(
+            find_pauses(&samples, &[line(15.0, 16.0)], &[], 20.0),
+            Some(vec![])
+        );
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn a_slow_drift_is_no_pause() {
+        // One cell that moves is enough: slow motion in a corner of a black frame.
+        let corner: Vec<crate::FrameFingerprint> = (0..=40)
+            .map(|i| {
+                let mut fingerprint = vec![0; 64];
+                fingerprint[9] = 100 + 2 * i as u8;
+                crate::FrameFingerprint {
+                    time_s: i as f64 / 2.0,
+                    fingerprint,
+                }
+            })
+            .collect();
+        assert_eq!(
+            find_pauses(&corner, &[line(19.0, 20.0)], &[], 20.0),
+            Some(vec![])
+        );
+        // Two grey levels more every half second, as the turning Earth's busiest cell: each step
+        // is under the threshold, but within a second the picture has moved on from where it
+        // was, never still for 1.5 s.
+        let samples: Vec<crate::FrameFingerprint> = (0..=40)
+            .map(|i| crate::FrameFingerprint {
+                time_s: i as f64 / 2.0,
+                fingerprint: vec![100 + 2 * i as u8; 64],
+            })
+            .collect();
+        assert_eq!(
+            find_pauses(&samples, &[line(19.0, 20.0)], &[], 20.0),
+            Some(vec![])
+        );
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn pictures_far_apart_or_across_a_cut_end_a_pause() {
+        // The same picture every 10 s over a silent minute: what happened in between is unknown.
+        let sparse: Vec<crate::FrameFingerprint> = (0..=6)
+            .map(|i| crate::FrameFingerprint {
+                time_s: i as f64 * 10.0,
+                fingerprint: vec![100; 64],
+            })
+            .collect();
+        assert_eq!(
+            find_pauses(&sparse, &[line(60.0, 61.0)], &[], 61.0),
+            Some(vec![])
+        );
+        // Held 2–15 s with a cut at 9 s (two dark shots that look alike): two pauses, not one.
+        let samples = half_seconds(20.0, (2.0, 15.0));
+        let pauses = find_pauses(&samples, &[line(19.0, 20.0)], &[9.0], 20.0).expect("subtitles");
+        let spans: Vec<(f64, f64)> = pauses.iter().map(|p| (p.start_s, p.end_s)).collect();
+        assert_eq!(spans, [(2.0, 8.5), (9.0, 15.0)]);
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn without_subtitles_pauses_are_not_looked_for() {
+        assert_eq!(
+            find_pauses(&half_seconds(20.0, (0.0, 20.0)), &[], &[], 20.0),
+            None
+        );
     }
 
     #[test]
     fn a_segment_the_summary_already_says_is_dropped() {
         let answer = response(
             json!({"summary": "A dog runs across the lawn and jumps a fence.",
-            "distinct_parts": false, "main": [], "segments": [
+            "main": [], "segments": [
                 {"start_s": 1.0, "end_s": 4.0, "description": "A dog runs across the lawn"},
                 {"start_s": 5.0, "end_s": 7.0, "description": "The owner drops a red ball"}
             ]}),
@@ -1833,7 +2300,7 @@ mod tests {
     #[test]
     fn a_short_description_inside_the_summary_is_not_a_repeat() {
         let answer = response(
-            json!({"summary": "A dog runs across the lawn.", "distinct_parts": false,
+            json!({"summary": "A dog runs across the lawn.",
             "main": [], "segments": [
                 {"start_s": 1.0, "end_s": 4.0, "description": "A dog"}
             ]}),
@@ -1846,7 +2313,7 @@ mod tests {
     #[test]
     fn the_main_range_is_read_and_kept_inside_the_clip() {
         let read = |main: Value| {
-            parse_answer(&issue_example(true, main), 37.0, MomentsMode::Important)
+            parse_answer(&issue_example(main), 37.0, MomentsMode::Important)
                 .expect("description")
                 .main
         };
@@ -1877,12 +2344,12 @@ mod tests {
     }
 
     #[test]
-    fn the_important_schema_asks_for_main_and_distinct_parts_and_full_does_not() {
+    fn the_important_schema_asks_for_main_and_markers_and_full_does_not() {
         let important = schema_for(MomentsMode::Important);
         assert_eq!(important["properties"]["main"]["type"], "array");
-        assert_eq!(important["properties"]["distinct_parts"]["type"], "boolean");
+        assert_eq!(important["properties"]["markers"]["type"], "array");
         let required = important["required"].as_array().unwrap();
-        assert!(required.contains(&json!("main")) && required.contains(&json!("distinct_parts")));
+        assert!(required.contains(&json!("main")) && required.contains(&json!("markers")));
         assert_eq!(schema(), schema_for(MomentsMode::Full));
         assert!(schema()["properties"].get("main").is_none());
     }

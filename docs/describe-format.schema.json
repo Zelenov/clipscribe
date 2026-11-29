@@ -30,6 +30,7 @@
     "cuts": {"type": "array", "items": {"$ref": "#/$defs/time"}},
     "parts": {"type": "array", "items": {"$ref": "#/$defs/part"}},
     "moments": {"type": "array", "items": {"$ref": "#/$defs/marker"}},
+    "pauses": {"type": "array", "items": {"$ref": "#/$defs/span"}},
     "people": {"type": "array", "items": {"$ref": "#/$defs/person"}},
     "faces": {"type": "array", "items": {"$ref": "#/$defs/track"}},
     "texts": {"type": "array", "items": {"$ref": "#/$defs/text"}},

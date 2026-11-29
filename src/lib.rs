@@ -2,7 +2,8 @@
 //!
 //! In: a video file, its subtitles if it has any, and [`Options`] (API key, model, language,
 //! frame sampling, moments mode). Out: a [`Description`] (a one-sentence summary and, by default,
-//! only the moments worth an editor's attention — see [`MomentsMode`]) and what the request cost.
+//! the clip's stories, their beats as markers and the pauses — see [`MomentsMode`]) and what the
+//! request cost.
 //! Frames are key frames by default (at most 60, 512 px, JPEG, in memory only), one per
 //! equal-sized window of the clip where the picture changes the most (see [`FrameSampling`]), and
 //! sent with the subtitles in one request; see [`build_request`] for the prompt.
@@ -1014,6 +1015,7 @@ mod tests {
             segments: vec![],
             main: None,
             lang: None,
+            ..Default::default()
         };
         let result = suggest_tags(
             &description,
@@ -1183,12 +1185,80 @@ mod tests {
         );
         let d = &described.description;
         assert!(!d.summary.is_empty());
-        // `Important` mode may legitimately return no segments at all for this clip (a single
-        // continuous shot with nothing standing out) — that is the feature, not a failure.
+        // One continuous shot is one story, which is the summary's: no segments is a right
+        // answer here.
         assert!(d
             .segments
             .iter()
             .all(|s| s.start_s >= 0.0 && s.end_s <= described.duration_s));
+    }
+
+    /// The issue's test for stories (#63), only when `CLIPSCRIBE_LIVE_API_KEY` is set: unrelated
+    /// clips joined into one video (`tests/clips/stitched.mp4`: the Earth 0–12 s with its last
+    /// frame held from 8 s, a fractal 12–20 s, cells 20–28 s) come back as one story each, every
+    /// start and end within 2.5 s of the clip's.
+    #[cfg(all(feature = "frames", target_os = "linux"))]
+    #[test]
+    fn live_stories_of_joined_clips_are_the_clips() {
+        let Some(api_key) = std::env::var("CLIPSCRIBE_LIVE_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+        else {
+            eprintln!("CLIPSCRIBE_LIVE_API_KEY not set: live test skipped");
+            return;
+        };
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/clips/stitched.mp4");
+        let options = Options {
+            api_key: api_key.trim().to_string(),
+            model: Model::default(),
+            language: SummaryLanguage::English,
+            frame_sampling: FrameSampling::KeyFrames,
+            moments: MomentsMode::Important,
+            instructions: None,
+        };
+        let described = match describe(&path, &[], &options, &AtomicBool::new(false), |_| {}) {
+            Ok(described) => described,
+            Err(Error::Ai(e @ (AiError::OutOfCredit(_) | AiError::LimitReached(_)))) => {
+                eprintln!("live test skipped: {}", e.reason());
+                return;
+            }
+            Err(e) => panic!("answer: {e:?}"),
+        };
+        eprintln!("live stories: {:#?}", described.description);
+        // Which frames were sent: they differ between platforms' decoders, and the stories
+        // depend on them.
+        let dir = std::env::temp_dir().join(format!("clipscribe-live-{}", std::process::id()));
+        if dump_clip_frames(
+            &path,
+            &dir,
+            FrameSampling::KeyFrames,
+            &AtomicBool::new(false),
+        )
+        .is_ok()
+        {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if let Ok(json) = std::fs::read_to_string(entry.path().join("frames.json")) {
+                    eprintln!("live stories, frames sent: {json}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = &described.description;
+        for (start_s, end_s) in [(0.0, 12.0), (12.0, 20.0), (20.0, 28.0)] {
+            assert!(
+                d.segments
+                    .iter()
+                    .any(|s| (s.start_s - start_s).abs() <= 2.5 && (s.end_s - end_s).abs() <= 2.5),
+                "no story for the clip at {start_s}–{end_s} s: {:?}",
+                d.segments
+            );
+        }
+        assert!(d
+            .markers
+            .iter()
+            .all(|m| (0.0..=described.duration_s).contains(&m.time_s)));
+        assert_eq!(d.pauses, None, "no subtitles: pauses not looked for");
     }
 
     /// [`live_description_of_a_test_clip`] with a note, only when `CLIPSCRIBE_LIVE_API_KEY` is set:

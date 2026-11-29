@@ -26,8 +26,9 @@ use progress::{Batch, Outcome, Plan, Totals};
 /// Describe what happens in video clips, and when, with Claude.
 ///
 /// Sends frames (key frames by default, at most 60) and the `.srt` next to each video, if there
-/// is one, and prints a one-sentence summary and time-ranged key moments. Several videos are
-/// described at once (--jobs); results print in input order.
+/// is one, and prints a one-sentence summary, the clip's stories, their markers and, with
+/// subtitles, the pauses. Several videos are described at once (--jobs); results print in input
+/// order.
 #[derive(Parser, Debug)]
 #[command(name = "clipscribe", version)]
 #[command(group(ArgGroup::new("cache").args(["resume", "force"])))]
@@ -81,8 +82,9 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     instructions_file: Option<PathBuf>,
 
-    /// How many moments (segments) a description gets: important (only what stands out, possibly
-    /// none) or full (the whole clip in consecutive stretches, today's old behaviour).
+    /// How many moments (segments) a description gets: important (the clip's stories, each a
+    /// stretch that could be posted on its own, possibly none, with markers for their beats) or
+    /// full (the whole clip in consecutive stretches, no markers).
     #[arg(long, value_enum, default_value_t = MomentsArg::Important)]
     moments: MomentsArg,
 
@@ -1220,6 +1222,88 @@ fn main_json(description: &clipscribe::Description) -> serde_json::Value {
     }
 }
 
+/// The moments as text lines: each story (`0:00–0:12  Title: description`) in order of start,
+/// with its markers indented under it (`    0:05  Title: description`), then the pauses on one
+/// line. A marker belongs to the shortest story it falls in (stories can overlap); one in no
+/// story stands on its own, not indented, where its time puts it.
+fn moment_lines(description: &clipscribe::Description) -> Vec<String> {
+    let text = |title: &str, description: &str| {
+        if description.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}: {description}")
+        }
+    };
+    let stories = &description.segments;
+    // Sorted by (where its group starts, which story it is, a story before its markers, its own
+    // time); a marker in no story is a group of its own.
+    let mut lines: Vec<(f64, usize, u8, f64, String)> = stories
+        .iter()
+        .enumerate()
+        .map(|(n, s)| {
+            let line = format!(
+                "  {}\u{2013}{}  {}",
+                format_time(s.start_s),
+                format_time(s.end_s),
+                text(&s.title, &s.description)
+            );
+            (s.start_s, n, 0, s.start_s, line)
+        })
+        .collect();
+    for m in &description.markers {
+        let story = stories
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| (s.start_s..=s.end_s).contains(&m.time_s))
+            .min_by(|(_, a), (_, b)| (a.end_s - a.start_s).total_cmp(&(b.end_s - b.start_s)));
+        let (group, n, indent) = match story {
+            Some((n, s)) => (s.start_s, n, "    "),
+            None => (m.time_s, usize::MAX, "  "),
+        };
+        let line = format!(
+            "{indent}{}  {}",
+            format_time(m.time_s),
+            text(&m.title, &m.description)
+        );
+        lines.push((group, n, 1, m.time_s, line));
+    }
+    lines.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.total_cmp(&b.3))
+    });
+    let mut out: Vec<String> = lines.into_iter().map(|(.., line)| line).collect();
+    if let Some(pauses) = description.pauses.as_ref().filter(|p| !p.is_empty()) {
+        let spans: Vec<String> = pauses
+            .iter()
+            .map(|p| format!("{}\u{2013}{}", format_time(p.start_s), format_time(p.end_s)))
+            .collect();
+        out.push(format!("  Pauses: {}", spans.join(", ")));
+    }
+    out
+}
+
+/// `markers` for --json: `t_s`, `title`, `description` (empty when the title says it all) each.
+fn markers_json(description: &clipscribe::Description) -> serde_json::Value {
+    json!(description
+        .markers
+        .iter()
+        .map(|m| json!({"t_s": m.time_s, "title": m.title, "description": m.description}))
+        .collect::<Vec<_>>())
+}
+
+/// `pauses` for --json: `null` when they were not looked for (a clip without subtitles).
+fn pauses_json(description: &clipscribe::Description) -> serde_json::Value {
+    match &description.pauses {
+        Some(pauses) => json!(pauses
+            .iter()
+            .map(|p| json!({"start_s": p.start_s, "end_s": p.end_s}))
+            .collect::<Vec<_>>()),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// A described clip as text: the header line (length, frames, cost, whether it came from the
 /// cache), the summary, the moments and, when a vocabulary was used, the tags.
 fn print_clip(video: &Path, record: &ClipRecord, cached: bool) {
@@ -1235,14 +1319,8 @@ fn print_clip(video: &Path, record: &ClipRecord, cached: bool) {
     );
     println!("  {}", clip.description.summary);
     print_main(&clip.description);
-    for moment in &clip.description.segments {
-        println!(
-            "  {}–{}  {}: {}",
-            format_time(moment.start_s),
-            format_time(moment.end_s),
-            moment.title,
-            moment.description
-        );
+    for line in moment_lines(&clip.description) {
+        println!("{line}");
     }
     if let Some(tags) = &clip.tags {
         if !tags.tags.is_empty() {
@@ -1324,6 +1402,8 @@ fn clip_to_json(
             }
             moment
         }).collect::<Vec<_>>(),
+        "markers": markers_json(&clip.description),
+        "pauses": pauses_json(&clip.description),
     });
     if let Some(tags) = &clip.tags {
         value["tags"] = json!(tags
@@ -1590,6 +1670,7 @@ mod tests {
                             .to_string(),
                     }],
                     lang: None,
+                    ..Default::default()
                 },
                 tags: Some(TagSuggestions {
                     tags: vec![
@@ -1701,7 +1782,8 @@ mod tests {
     }
 
     /// Without --tags, --groups or the cache, a clip's JSON has exactly the fields it had before
-    /// folder runs, so existing scripts see no difference.
+    /// folder runs (plus `markers` and `pauses`, which every description has), so existing
+    /// scripts see no difference.
     #[test]
     fn clip_to_json_without_tags_groups_or_cache_keeps_the_old_fields() {
         let json = clip_to_json(Path::new("hike.mp4"), &sample_without_tags(), false, None);
@@ -1720,8 +1802,10 @@ mod tests {
                 "file",
                 "frames",
                 "main",
+                "markers",
                 "model",
                 "moments",
+                "pauses",
                 "summary",
                 "usage"
             ]
@@ -1915,6 +1999,108 @@ mod tests {
         });
         let json = clip_to_json(Path::new("hike.mp4"), &described, false, None);
         assert_eq!(json["main"], json!({"start_s": 7.0, "end_s": 28.5}));
+    }
+
+    #[test]
+    fn markers_sit_under_their_story_and_pauses_end_the_moments() {
+        let mut described = sample();
+        let description = &mut described.clip.description;
+        description.segments = vec![clipscribe::Segment {
+            start_s: 2.0,
+            end_s: 20.0,
+            title: "Trail".to_string(),
+            description: "A trail winds up a hill.".to_string(),
+        }];
+        description.markers = vec![
+            clipscribe::Marker {
+                time_s: 1.0,
+                title: "Boots".to_string(),
+                description: String::new(),
+            },
+            clipscribe::Marker {
+                time_s: 9.5,
+                title: "Summit view".to_string(),
+                description: "The valley opens up below.".to_string(),
+            },
+        ];
+        let json = clip_to_json(Path::new("hike.mp4"), &described, false, None);
+        assert_eq!(json["pauses"], serde_json::Value::Null, "not looked for");
+        assert_eq!(
+            json["markers"][1],
+            json!({"t_s": 9.5, "title": "Summit view", "description": "The valley opens up below."})
+        );
+        described.clip.description.pauses = Some(vec![
+            clipscribe::Pause {
+                start_s: 12.0,
+                end_s: 14.5,
+            },
+            clipscribe::Pause {
+                start_s: 30.0,
+                end_s: 33.0,
+            },
+        ]);
+        assert_eq!(
+            moment_lines(&described.clip.description),
+            [
+                "  0:01  Boots",
+                "  0:02\u{2013}0:20  Trail: A trail winds up a hill.",
+                "    0:09  Summit view: The valley opens up below.",
+                "  Pauses: 0:12\u{2013}0:14, 0:30\u{2013}0:33",
+            ]
+        );
+        let json = clip_to_json(Path::new("hike.mp4"), &described, false, None);
+        assert_eq!(json["pauses"][0], json!({"start_s": 12.0, "end_s": 14.5}));
+    }
+
+    #[test]
+    fn a_marker_in_overlapping_stories_sits_under_the_shortest_one() {
+        let story = |start_s: f64, end_s: f64, title: &str| clipscribe::Segment {
+            start_s,
+            end_s,
+            title: title.to_string(),
+            description: String::new(),
+        };
+        let marker = |time_s: f64, title: &str| clipscribe::Marker {
+            time_s,
+            title: title.to_string(),
+            description: String::new(),
+        };
+        let description = clipscribe::Description {
+            segments: vec![story(0.0, 30.0, "Long"), story(10.0, 20.0, "Short")],
+            markers: vec![
+                marker(5.0, "Early"),
+                marker(15.0, "Middle"),
+                marker(25.0, "Late"),
+                marker(40.0, "After"),
+            ],
+            ..clipscribe::Description::default()
+        };
+        assert_eq!(
+            moment_lines(&description),
+            [
+                "  0:00\u{2013}0:30  Long",
+                "    0:05  Early",
+                "    0:25  Late",
+                "  0:10\u{2013}0:20  Short",
+                "    0:15  Middle",
+                "  0:40  After",
+            ]
+        );
+        // Two stories that start together: each keeps its own markers.
+        let description = clipscribe::Description {
+            segments: vec![story(10.0, 30.0, "Long"), story(10.0, 15.0, "Short")],
+            markers: vec![marker(12.0, "In short"), marker(25.0, "Only in long")],
+            ..clipscribe::Description::default()
+        };
+        assert_eq!(
+            moment_lines(&description),
+            [
+                "  0:10\u{2013}0:30  Long",
+                "    0:25  Only in long",
+                "  0:10\u{2013}0:15  Short",
+                "    0:12  In short",
+            ]
+        );
     }
 
     #[test]

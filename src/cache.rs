@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::describe::{Description, FrameSampling, MainRange, MomentsMode, Segment};
+use crate::describe::{Description, FrameSampling, MainRange, Marker, MomentsMode, Pause, Segment};
 use crate::folder::{DescribedClip, FrameFingerprint};
 use crate::provider::AiUsage;
 use crate::tags::{Tag, TagRange, TagSuggestion, TagSuggestions};
@@ -98,7 +98,7 @@ fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
 pub struct CacheKey {
     /// Which file it is: see [`FileIdentity`].
     pub identity: FileIdentity,
-    /// e.g. `model=claude-haiku-4-5 language=en frames=keyframes moments=important tags=none
+    /// e.g. `model=claude-haiku-4-5 language=en frames=keyframes moments=stories tags=none
     /// subtitles=none`.
     pub settings: String,
 }
@@ -141,7 +141,8 @@ impl CacheKey {
             FrameSampling::Shots => "shots",
         };
         let moments = match options.moments {
-            MomentsMode::Important => "important",
+            // Not "important": answers from before stories and markers are asked again.
+            MomentsMode::Important => "stories",
             MomentsMode::Full => "full",
         };
         // Only when there are notes, so a key without them is what it always was.
@@ -348,6 +349,15 @@ fn record_to_json(record: &ClipRecord) -> Value {
             "title": s.title,
             "description": s.description,
         })).collect::<Vec<_>>(),
+        "markers": clip.description.markers.iter().map(|m| json!({
+            "t_s": m.time_s,
+            "title": m.title,
+            "description": m.description,
+        })).collect::<Vec<_>>(),
+        "pauses": clip.description.pauses.as_ref().map(|pauses| pauses.iter().map(|p| json!({
+            "start_s": p.start_s,
+            "end_s": p.end_s,
+        })).collect::<Vec<_>>()),
         "tags": clip.tags.as_ref().map(|tags| json!({
             "tags": tags.tags.iter().map(|t| json!({
                 "name": t.name,
@@ -397,6 +407,37 @@ fn record_from_json(value: &Value) -> Option<ClipRecord> {
     ) {
         (Some(start_s), Some(end_s)) => Some(MainRange { start_s, end_s }),
         _ => None,
+    };
+    // Absent in lines written before markers existed.
+    let markers = match &value["markers"] {
+        Value::Null => Vec::new(),
+        markers => markers
+            .as_array()?
+            .iter()
+            .map(|m| {
+                Some(Marker {
+                    time_s: f64_of(&m["t_s"])?,
+                    title: string(&m["title"])?,
+                    description: string(&m["description"])?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?,
+    };
+    // Absent in lines written before pauses existed, and `null` when they were not looked for.
+    let pauses = match &value["pauses"] {
+        Value::Null => None,
+        pauses => Some(
+            pauses
+                .as_array()?
+                .iter()
+                .map(|p| {
+                    Some(Pause {
+                        start_s: f64_of(&p["start_s"])?,
+                        end_s: f64_of(&p["end_s"])?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ),
     };
     let tags = match &value["tags"] {
         Value::Null => None,
@@ -454,6 +495,8 @@ fn record_from_json(value: &Value) -> Option<ClipRecord> {
                 main,
                 // Absent in lines written before the language was asked for.
                 lang: string(&value["lang"]),
+                markers,
+                pauses,
             },
             tags,
             usage: AiUsage {
@@ -513,6 +556,15 @@ mod tests {
                         end_s: 2.75,
                     }),
                     lang: None,
+                    markers: vec![Marker {
+                        time_s: 1.5,
+                        title: "Goat".to_string(),
+                        description: "The goat chews.".to_string(),
+                    }],
+                    pauses: Some(vec![Pause {
+                        start_s: 3.0,
+                        end_s: 5.5,
+                    }]),
                 },
                 tags: Some(TagSuggestions {
                     tags: vec![TagSuggestion {
@@ -620,7 +672,7 @@ mod tests {
         let base = CacheKey::new(&video, &options(), None, true).expect("key");
         assert_eq!(
             base.settings,
-            "model=claude-haiku-4-5 language=en frames=keyframes moments=important tags=none \
+            "model=claude-haiku-4-5 language=en frames=keyframes moments=stories tags=none \
              subtitles=none"
         );
         let other_model = Options {
@@ -703,6 +755,17 @@ mod tests {
         };
         let back = record_from_json(&record_to_json(&no_tags)).expect("record");
         assert_eq!(back, no_tags);
+    }
+
+    #[test]
+    fn a_line_from_before_markers_and_pauses_reads_without_them() {
+        let mut line = record_to_json(&record(identity(1), "A goat."));
+        let object = line.as_object_mut().expect("object");
+        object.remove("markers");
+        object.remove("pauses");
+        let back = record_from_json(&line).expect("record");
+        assert!(back.clip.description.markers.is_empty());
+        assert_eq!(back.clip.description.pauses, None);
     }
 
     #[test]

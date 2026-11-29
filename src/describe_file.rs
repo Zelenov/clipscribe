@@ -80,6 +80,10 @@ pub struct DescribeFile {
     pub parts: Option<Vec<Marker>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moments: Option<Vec<Marker>>,
+    /// Stretches with no speech and nothing new on screen, which can be cut out to make a story
+    /// tighter; sorted. Measured, never edited by a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<Vec<Span>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<Vec<Person>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,7 +134,8 @@ pub enum By {
     User,
 }
 
-/// A part or a moment: a marker.
+/// A part or a moment: a marker. Not [`crate::Marker`], a story beat of a [`crate::Description`],
+/// which becomes a point moment here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
     pub id: String,
@@ -288,8 +293,9 @@ impl DescribeFile {
         std::fs::rename(&tmp, path)
     }
 
-    /// A file from one description run: summary, usable range, parts or moments (all `by: ai`),
-    /// cuts and tags as far as the run made them. People, faces and texts are left absent (not
+    /// A file from one description run: summary, usable range, parts or moments (all `by: ai`;
+    /// stories become moments with an end, their markers point moments), pauses, cuts and tags as
+    /// far as the run made them. People, faces and texts are left absent (not
     /// done): this run does not look for them.
     pub fn from_described(description: &Description, facts: RunFacts) -> Self {
         // Compared with the rounded times below, so no part ends up zero-long at the end.
@@ -297,23 +303,26 @@ impl DescribeFile {
         // This run names no people, so a stray `@pN` from the model names no one.
         let plain = |text: &str| drop_unknown_mentions(text, &[]);
         let mut taken = HashSet::new();
-        let marker =
-            |taken: &mut HashSet<String>, start_s: f64, end_s: f64, title: &str, text: &str| {
-                let id = new_id(taken);
-                taken.insert(id.clone());
-                let title = marker_title(title, text);
-                Marker {
-                    id,
-                    by: By::Ai,
-                    start_s: round_ms(start_s),
-                    end_s: Some(round_ms(end_s)),
-                    description: (!text.trim().is_empty() && text.trim() != title)
-                        .then(|| plain(text.trim())),
-                    title: Some(title),
-                    color: None,
-                    extra: Extra::new(),
-                }
-            };
+        let marker = |taken: &mut HashSet<String>,
+                      start_s: f64,
+                      end_s: Option<f64>,
+                      title: &str,
+                      text: &str| {
+            let id = new_id(taken);
+            taken.insert(id.clone());
+            let title = marker_title(title, text);
+            Marker {
+                id,
+                by: By::Ai,
+                start_s: round_ms(start_s),
+                end_s: end_s.map(round_ms),
+                description: (!text.trim().is_empty() && text.trim() != title)
+                    .then(|| plain(text.trim())),
+                title: Some(title),
+                color: None,
+                extra: Extra::new(),
+            }
+        };
         let (parts, moments) = match facts.moments {
             MomentsMode::Full => {
                 let mut segments = description.segments.clone();
@@ -336,7 +345,7 @@ impl DescribeFile {
                     .enumerate()
                     .map(|(n, (start, s))| {
                         let end = starts.get(n + 1).map_or(duration_s, |(next, _)| *next);
-                        marker(&mut taken, *start, end, &s.title, &s.description)
+                        marker(&mut taken, *start, Some(end), &s.title, &s.description)
                     })
                     .collect();
                 (Some(parts), None)
@@ -349,9 +358,13 @@ impl DescribeFile {
                         let start = s.start_s.clamp(0.0, duration_s);
                         let end = s.end_s.clamp(0.0, duration_s);
                         (round_ms(end) > round_ms(start))
-                            .then(|| marker(&mut taken, start, end, &s.title, &s.description))
+                            .then(|| marker(&mut taken, start, Some(end), &s.title, &s.description))
                     })
                     .collect();
+                for m in &description.markers {
+                    let start = m.time_s.clamp(0.0, duration_s);
+                    moments.push(marker(&mut taken, start, None, &m.title, &m.description));
+                }
                 sort_markers(&mut moments);
                 (None, Some(moments))
             }
@@ -406,6 +419,23 @@ impl DescribeFile {
             cuts,
             parts,
             moments,
+            pauses: description.pauses.as_ref().map(|pauses| {
+                let mut spans: Vec<Span> = pauses
+                    .iter()
+                    .map(|p| Span {
+                        start_s: round_ms(p.start_s.clamp(0.0, duration_s)),
+                        end_s: round_ms(p.end_s.clamp(0.0, duration_s)),
+                        extra: Extra::new(),
+                    })
+                    .filter(|p| p.end_s > p.start_s)
+                    .collect();
+                spans.sort_by(|a, b| {
+                    a.start_s
+                        .total_cmp(&b.start_s)
+                        .then(a.end_s.total_cmp(&b.end_s))
+                });
+                spans
+            }),
             people: None,
             faces: None,
             texts: None,
@@ -442,8 +472,9 @@ impl DescribeFile {
     /// - A new AI person matches a kept person only when its faces meet exactly one.
     /// - A new AI person whose faces overlap a kept person's faces (in time and place) is that
     ///   person: the kept person gets the new faces, and `@pN` in new text is rewritten.
-    /// - Faces, texts, cuts, tags, `summary`, `usable`, `duration_s`, `frame` and `lang` come
-    ///   from `new`; `in_out` and unknown fields from here.
+    /// - Faces, texts, cuts, pauses, tags, `summary`, `usable`, `duration_s`, `frame` and `lang`
+    ///   come from `new` (any of the lists absent there: kept from here); `in_out` and unknown
+    ///   fields from here.
     /// - New AI ids never repeat an id kept here.
     pub fn merge_run(&self, new: DescribeFile) -> DescribeFile {
         let mut out = new;
@@ -464,6 +495,9 @@ impl DescribeFile {
         }
         if out.cuts.is_none() {
             out.cuts = self.cuts.clone();
+        }
+        if out.pauses.is_none() {
+            out.pauses = self.pauses.clone();
         }
         if out.tags.is_none() {
             out.tags = self.tags.clone();
@@ -702,6 +736,12 @@ impl DescribeFile {
         if let Some(cuts) = &mut self.cuts {
             cuts.retain(|t| *t < d);
         }
+        if let Some(pauses) = &mut self.pauses {
+            pauses.retain(|p| p.start_s < d);
+            for p in pauses.iter_mut() {
+                p.end_s = p.end_s.min(d);
+            }
+        }
         if let Some(moments) = &mut self.moments {
             // An AI moment past the end goes; a user one moves back to the end.
             moments.retain(|m| m.start_s <= d || m.by == By::User);
@@ -800,6 +840,22 @@ impl DescribeFile {
             }
             if cuts.windows(2).any(|w| w[1] < w[0]) {
                 bad("cuts are not sorted".to_string());
+            }
+        }
+        if let Some(pauses) = &self.pauses {
+            for p in pauses {
+                if !(in_video(p.start_s) && in_video(p.end_s) && p.end_s > p.start_s) {
+                    bad(format!(
+                        "pause {}–{} is not a stretch of the video",
+                        p.start_s, p.end_s
+                    ));
+                }
+            }
+            if pauses
+                .windows(2)
+                .any(|w| (w[1].start_s, w[1].end_s) < (w[0].start_s, w[0].end_s))
+            {
+                bad("pauses are not sorted".to_string());
             }
         }
 
