@@ -319,7 +319,11 @@ pub struct Marker {
 }
 
 /// A stretch with no speech and nothing new on screen, which an editor can cut out to make a
-/// story tighter. Measured from the subtitles and the frames, never asked of the model.
+/// story tighter. Measured from the subtitles and the frames, never asked of the model: between
+/// two subtitle lines, where every picture read stays within a few grey levels of the first in
+/// every part of the frame. A pause never spans more than 2 s between two pictures read, or a
+/// cut, so clips over two minutes (fewer pictures read) find fewer pauses and
+/// [`FrameSampling::Shots`] few at all: fewer pauses, never wrong ones.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pause {
     pub start_s: f64,
@@ -1017,12 +1021,12 @@ pub fn build_request(
              not have to cover the clip. A fast montage of many short shots is one story that \
              covers the whole montage (its shots are markers, below). A stretch with no speech \
              and nothing happening inside a story does not end it: the editor can cut it out. A \
-             story longer than about three minutes is cut short at a sensible point. Footage joined from unrelated clips gives one story per clip, \
-             starting and ending where that clip does. When the whole clip is one story, the \
-             summary says it and there are no segments: never a segment that covers the whole \
-             clip. Each segment says what its story is in one short sentence with the key \
-             details (place, action, people, objects, on-screen text), which the summary does \
-             not just repeat.\n\
+             story longer than about three minutes is cut short at a sensible point. Footage \
+             joined from unrelated clips gives one story per clip, starting and ending where that \
+             clip does. When the whole clip is one story, the summary says it and there are no \
+             segments: never a segment that covers the whole clip. Each segment says what its \
+             story is in one short sentence with the key details (place, action, people, objects, \
+             on-screen text), which the summary does not just repeat.\n\
              Then the markers: the beats the stories are made of, each a point in time (t_s) \
              with a title (the same rule as a segment's, below) and one short sentence. One \
              marker per scene or subject (a story about an elephant and a hedgehog has one for \
@@ -1258,12 +1262,13 @@ const SPEECH_MARGIN_S: f64 = 0.25;
 #[cfg(feature = "frames")]
 const MIN_PAUSE_S: f64 = 1.5;
 
-/// How much a frame may differ from the first frame of a pause ([`fingerprint_diff`], the mean
-/// change of an 8×8 grid of luma) and still show nothing new: a held frame differs by 0, a clip
-/// at rest by compression noise (under 0.005), a slow pan or a zoom by 0.03 or more every half
-/// second.
+/// How much any one cell of a picture's fingerprint (an 8×8 grid of average luma, 0–255) may
+/// differ from the first picture of a pause and still show nothing new. Every cell, not their
+/// mean: slow motion in a small part of the frame hides in a mean. Measured on the test clips: a
+/// held frame changes its busiest cell by 0–1, the slowly turning Earth (small in a black frame,
+/// its mean change only 0.004 over 1.5 s) by 6–10 within 1.5 s, a zoom or a cut by 20 to 180.
 #[cfg(feature = "frames")]
-const STILL_DIFF: f64 = 0.01;
+const STILL_CELL_DIFF: u8 = 4;
 
 /// The longest gap between two pictures a pause may span, in seconds: what happens between two
 /// pictures further apart is not known (someone can walk through), so they end a pause. One
@@ -1275,14 +1280,15 @@ const MAX_PROBE_GAP_S: f64 = 2.05;
 
 /// The pauses of a clip `duration_s` long with `cues` (its subtitles): the stretches with no
 /// speech (between lines, [`SPEECH_MARGIN_S`] away from each) where the picture shows nothing new
-/// (every frame of `samples`, the fingerprints of the frames read from the clip, within
-/// [`STILL_DIFF`] of the stretch's first frame), at least [`MIN_PAUSE_S`] long. A pause runs from
+/// (every one of `probes`, the fingerprints of the pictures read from the clip, within
+/// [`STILL_CELL_DIFF`] of the stretch's first picture in every cell), at least [`MIN_PAUSE_S`]
+/// long. A pause runs from
 /// the first still frame to the last one, never past either; two neighbouring frames more than
 /// [`MAX_PROBE_GAP_S`] apart, or with one of `cuts` (shot changes, seconds) between them, end it.
 /// `None` without cues: silence cannot be told from untranscribed speech.
 #[cfg(feature = "frames")]
 pub(crate) fn find_pauses(
-    samples: &[crate::FrameFingerprint],
+    probes: &[crate::FrameFingerprint],
     cues: &[Cue],
     cuts: &[f64],
     duration_s: f64,
@@ -1311,14 +1317,14 @@ pub(crate) fn find_pauses(
     if from < duration_s {
         silences.push((from, duration_s));
     }
-    let mut samples: Vec<&crate::FrameFingerprint> = samples.iter().collect();
-    samples.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    let mut probes: Vec<&crate::FrameFingerprint> = probes.iter().collect();
+    probes.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
     let mut pauses = Vec::new();
     for (start, end) in silences {
         if end - start < MIN_PAUSE_S {
             continue;
         }
-        let inside: Vec<&crate::FrameFingerprint> = samples
+        let inside: Vec<&crate::FrameFingerprint> = probes
             .iter()
             .copied()
             .filter(|s| s.time_s >= start && s.time_s <= end)
@@ -1328,10 +1334,12 @@ pub(crate) fn find_pauses(
             let still = i < inside.len() && {
                 let (a, b) = (&inside[first].fingerprint, &inside[i].fingerprint);
                 let (before, now) = (inside[i - 1].time_s, inside[i].time_s);
-                // `fingerprint_diff` says 0 for fingerprints it cannot compare: never still.
+                // Fingerprints that cannot be compared are never still.
                 !a.is_empty()
                     && a.len() == b.len()
-                    && fingerprint_diff(a, b) <= STILL_DIFF
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| x.abs_diff(*y) <= STILL_CELL_DIFF)
                     && now - before <= MAX_PROBE_GAP_S
                     && !cuts.iter().any(|cut| *cut > before && *cut <= now)
             };
@@ -2071,12 +2079,28 @@ mod tests {
     #[cfg(feature = "frames")]
     #[test]
     fn a_slow_drift_is_no_pause() {
-        // One grey level more every half second: each step is under the threshold, but the
-        // picture moves on from where it was within a second, never still for 1.5 s.
+        // One cell that moves is enough: slow motion in a corner of a black frame.
+        let corner: Vec<crate::FrameFingerprint> = (0..=40)
+            .map(|i| {
+                let mut fingerprint = vec![0; 64];
+                fingerprint[9] = 100 + 2 * i as u8;
+                crate::FrameFingerprint {
+                    time_s: i as f64 / 2.0,
+                    fingerprint,
+                }
+            })
+            .collect();
+        assert_eq!(
+            find_pauses(&corner, &[line(19.0, 20.0)], &[], 20.0),
+            Some(vec![])
+        );
+        // Two grey levels more every half second, as the turning Earth's busiest cell: each step
+        // is under the threshold, but within a second the picture has moved on from where it
+        // was, never still for 1.5 s.
         let samples: Vec<crate::FrameFingerprint> = (0..=40)
             .map(|i| crate::FrameFingerprint {
                 time_s: i as f64 / 2.0,
-                fingerprint: vec![100 + i as u8; 64],
+                fingerprint: vec![100 + 2 * i as u8; 64],
             })
             .collect();
         assert_eq!(

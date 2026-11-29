@@ -1080,6 +1080,21 @@ fn a_run_without_pauses_keeps_the_old_ones_and_a_run_with_them_replaces_them() {
         ..base(30.0)
     };
     assert_eq!(old.merge_run(new).pauses, Some(vec![]));
+    // A new run that measures the video a little shorter: kept pauses are cut to its end, and
+    // one that starts past it goes.
+    let old = DescribeFile {
+        pauses: Some(vec![span(2.0, 4.0), span(26.0, 29.5), span(29.6, 30.0)]),
+        ..base(30.0)
+    };
+    let merged = old.merge_run(base(29.5));
+    assert_eq!(
+        merged.pauses,
+        Some(vec![span(2.0, 4.0), span(26.0, 29.5)]),
+        "cut to the new length"
+    );
+    let merged = old.merge_run(base(29.0));
+    assert_eq!(merged.pauses, Some(vec![span(2.0, 4.0), span(26.0, 29.0)]));
+    assert_eq!(merged.problems(), Vec::<String>::new());
 }
 
 #[test]

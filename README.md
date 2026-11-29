@@ -39,10 +39,8 @@ markers, and the pauses an editor can cut come out, even for clips with no speec
   the stories: one per scene or subject, one per shot of a fast montage, never on a transition,
   each on the frame sent that makes the best screenshot. `important` mode only.
 - **Pauses** (`Description::pauses`, `Pause { start_s, end_s }`) are stretches with no speech and
-  nothing new on screen, to cut out: measured from the subtitles and the frames already read, so
-  they cost nothing. A pause never spans more than 2 s between two pictures read, or a cut, so
-  clips over two minutes find fewer pauses and `FrameSampling::Shots` few at all. `None` when the
-  clip has no subtitles (silence cannot be told from speech without them).
+  nothing new on screen, to cut out, measured from the subtitles and the frames already read (free;
+  limits in `Pause`'s docs). `None` when the clip has no subtitles.
 - A clip with a lead-in or lead-out gets a **main range** (`Description::main`, `"main"` in
   `--json`, `Main:` in the text output): the part an editor would keep, as a suggested In/Out.
   It is absent when the whole clip is usable, and never set in `full` mode.

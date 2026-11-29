@@ -55,9 +55,11 @@ screenshot" is one of them; with `--frames shots` those are mid-shot, never in a
    (`SPEECH_MARGIN_S`: lines are timed by hand or by speech recognition, neither exact to the
    frame), plus before the first and after the last line.
 2. **Nothing new on screen**: inside each gap, runs of decoded pictures whose 8×8 luma
-   fingerprint stays within 0.01 (`STILL_DIFF`, mean absolute change / 255) of the run's first
-   picture. Comparing with the run's first picture, not only the previous one, stops a slow drift
-   from passing as still.
+   fingerprint stays within 4 grey levels (`STILL_CELL_DIFF`) of the run's first picture **in
+   every cell**. Comparing with the run's first picture, not only the previous one, stops a slow
+   drift from passing as still; comparing every cell, not the mean, stops slow motion in a small
+   part of the frame from hiding in the average (review round 2: with a mean of 0.01 the turning
+   Earth, 0–8 s of the stitched clip, came out as a pause when nobody spoke over it).
 3. A pause runs from the run's first picture to its last, and is kept when at least 1.5 s long
    (`MIN_PAUSE_S`). What happens between two pictures is not known, so two neighbouring pictures
    more than 2.05 s apart (`MAX_PROBE_GAP_S`), or with a shot change between them (`--frames
@@ -70,9 +72,12 @@ and no tokens. The price: key frames on clips over two minutes are more than 2 s
 `--frames interval` there, so long clips find no pauses; shots sampling rarely has two pictures
 in one shot. Fewer pauses, never wrong ones.
 
-Measured on the test clips (fingerprint change): a held frame 0.0000; the slowly turning Earth
-0.002 per 0.5 s and 0.007 over 4 s; the Mandelbrot zoom and the Game of Life 0.02–0.04 per 0.5 s,
-and a cut 0.18–0.55. The threshold sits between a picture at rest and anything that moves.
+Measured on the test clips, the busiest cell's change from a picture 1.5 s earlier: a held frame
+0–1 grey levels; the slowly turning Earth 6–10 (its mean change only 0.004, which is why the
+mean is not used); the Mandelbrot zoom 50–90; a cut up to 180. Between neighbouring pictures 0.5 s
+apart the Earth changes its busiest cell by 2–4, so a run on it ends within a second, shorter
+than a pause. The threshold sits just above a held frame: real footage at rest with sensor noise
+or exposure flicker may exceed it, which loses a pause, never invents one.
 
 **Without subtitles, pauses are not looked for** (`None`, absent in the file, `null` in
 `--json`). Without them silence cannot be told from untranscribed speech, and a talking head with
@@ -173,6 +178,9 @@ on their own.
   Noted in `version.md` instead.
 - Sending the measured pauses to the model as text: the prompt now says a silent, still stretch
   does not end a story; sending them is a prompt change worth its own live check.
+- Fingerprinting the frames of `--frames interval` once instead of twice (before and after
+  turning them upright): 64 averages of a 512 px picture, next to its JPEG encoding, cost nothing
+  measurable, and one code path for the probes is simpler.
 - Sharing the markers/pauses JSON between the cache and `--json`: segments are written the same
   way twice today; the two formats are allowed to drift (the cache has its own version).
 

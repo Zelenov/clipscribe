@@ -1591,7 +1591,9 @@ mod tests {
 
         /// The stitched test clip holds its last Earth frame from 8 s to 12 s. With speech around
         /// that (0–7.5 s and 12.5–20 s) the held frame is the one pause; the fractal (12–20 s)
-        /// and the cells (20–28 s, no speech) move all the time, so they hold none.
+        /// and the cells (20–28 s, no speech) move all the time, so they hold none. With no speech
+        /// until the very end, the slowly turning Earth (0–8 s) is still no pause: only its held
+        /// frame is.
         #[test]
         fn the_held_frame_of_the_stitched_clip_is_its_one_pause() {
             let video = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/clips/stitched.mp4");
@@ -1600,15 +1602,21 @@ mod tests {
                 end: std::time::Duration::from_secs_f64(end),
                 text: "line".to_string(),
             };
-            let subtitles = [line(0.0, 7.5), line(12.5, 20.0)];
-            for frame_sampling in [FrameSampling::KeyFrames, FrameSampling::Interval] {
+            let speech_around = [line(0.0, 7.5), line(12.5, 20.0)];
+            let speech_at_the_end = [line(27.8, 28.0)];
+            for (subtitles, frame_sampling) in [
+                (&speech_around[..], FrameSampling::KeyFrames),
+                (&speech_around[..], FrameSampling::Interval),
+                (&speech_at_the_end[..], FrameSampling::KeyFrames),
+                (&speech_at_the_end[..], FrameSampling::Interval),
+            ] {
                 let options = Options {
                     frame_sampling,
                     ..options()
                 };
                 let prepared = prepare(
                     &video,
-                    &subtitles,
+                    subtitles,
                     None,
                     &options,
                     &AtomicBool::new(false),
@@ -1616,7 +1624,11 @@ mod tests {
                 )
                 .expect("prepared");
                 let pauses = prepared.pauses.expect("looked for: there are subtitles");
-                assert_eq!(pauses.len(), 1, "{frame_sampling:?}: {pauses:?}");
+                assert_eq!(
+                    pauses.len(),
+                    1,
+                    "{frame_sampling:?} {subtitles:?}: {pauses:?}"
+                );
                 let pause = pauses[0];
                 assert!(
                     (7.7..=9.0).contains(&pause.start_s) && (9.9..=12.0).contains(&pause.end_s),

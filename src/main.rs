@@ -1222,9 +1222,10 @@ fn main_json(description: &clipscribe::Description) -> serde_json::Value {
     }
 }
 
-/// The moments as text lines, in time order: each story (`0:00–0:12  Title: description`), the
-/// markers indented under it (`    0:05  Title: description`; one inside no story is not
-/// indented), then the pauses on one line.
+/// The moments as text lines: each story (`0:00–0:12  Title: description`) in order of start,
+/// with its markers indented under it (`    0:05  Title: description`), then the pauses on one
+/// line. A marker belongs to the shortest story it falls in (stories can overlap); one in no
+/// story stands on its own, not indented, where its time puts it.
 fn moment_lines(description: &clipscribe::Description) -> Vec<String> {
     let text = |title: &str, description: &str| {
         if description.is_empty() {
@@ -1233,41 +1234,42 @@ fn moment_lines(description: &clipscribe::Description) -> Vec<String> {
             format!("{title}: {description}")
         }
     };
-    // (time, a story before a marker at the same time, line)
-    let mut lines: Vec<(f64, u8, String)> = description
-        .segments
+    let stories = &description.segments;
+    // Sorted by (where its group starts, a story before its markers, its own time).
+    let mut lines: Vec<(f64, u8, f64, String)> = stories
         .iter()
         .map(|s| {
-            (
-                s.start_s,
-                0,
-                format!(
-                    "  {}\u{2013}{}  {}",
-                    format_time(s.start_s),
-                    format_time(s.end_s),
-                    text(&s.title, &s.description)
-                ),
-            )
+            let line = format!(
+                "  {}\u{2013}{}  {}",
+                format_time(s.start_s),
+                format_time(s.end_s),
+                text(&s.title, &s.description)
+            );
+            (s.start_s, 0, s.start_s, line)
         })
-        .chain(description.markers.iter().map(|m| {
-            let in_story = description
-                .segments
-                .iter()
-                .any(|s| (s.start_s..=s.end_s).contains(&m.time_s));
-            (
-                m.time_s,
-                1,
-                format!(
-                    "{}{}  {}",
-                    if in_story { "    " } else { "  " },
-                    format_time(m.time_s),
-                    text(&m.title, &m.description)
-                ),
-            )
-        }))
         .collect();
-    lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut out: Vec<String> = lines.into_iter().map(|(_, _, line)| line).collect();
+    for m in &description.markers {
+        let story = stories
+            .iter()
+            .filter(|s| (s.start_s..=s.end_s).contains(&m.time_s))
+            .min_by(|a, b| (a.end_s - a.start_s).total_cmp(&(b.end_s - b.start_s)));
+        let (group, indent) = match story {
+            Some(s) => (s.start_s, "    "),
+            None => (m.time_s, "  "),
+        };
+        let line = format!(
+            "{indent}{}  {}",
+            format_time(m.time_s),
+            text(&m.title, &m.description)
+        );
+        lines.push((group, 1, m.time_s, line));
+    }
+    lines.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.total_cmp(&b.2))
+    });
+    let mut out: Vec<String> = lines.into_iter().map(|(_, _, _, line)| line).collect();
     if let Some(pauses) = description.pauses.as_ref().filter(|p| !p.is_empty()) {
         let spans: Vec<String> = pauses
             .iter()
@@ -2044,6 +2046,42 @@ mod tests {
         );
         let json = clip_to_json(Path::new("hike.mp4"), &described, false, None);
         assert_eq!(json["pauses"][0], json!({"start_s": 12.0, "end_s": 14.5}));
+    }
+
+    #[test]
+    fn a_marker_in_overlapping_stories_sits_under_the_shortest_one() {
+        let story = |start_s: f64, end_s: f64, title: &str| clipscribe::Segment {
+            start_s,
+            end_s,
+            title: title.to_string(),
+            description: String::new(),
+        };
+        let marker = |time_s: f64, title: &str| clipscribe::Marker {
+            time_s,
+            title: title.to_string(),
+            description: String::new(),
+        };
+        let description = clipscribe::Description {
+            segments: vec![story(0.0, 30.0, "Long"), story(10.0, 20.0, "Short")],
+            markers: vec![
+                marker(5.0, "Early"),
+                marker(15.0, "Middle"),
+                marker(25.0, "Late"),
+                marker(40.0, "After"),
+            ],
+            ..clipscribe::Description::default()
+        };
+        assert_eq!(
+            moment_lines(&description),
+            [
+                "  0:00\u{2013}0:30  Long",
+                "    0:05  Early",
+                "    0:25  Late",
+                "  0:10\u{2013}0:20  Short",
+                "    0:15  Middle",
+                "  0:40  After",
+            ]
+        );
     }
 
     #[test]
