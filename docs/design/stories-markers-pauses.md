@@ -178,6 +178,20 @@ on their own.
 - Marker descriptions often restate their story's sentence in other words. Not filtered: a
   literal check would not catch it, and the title alone is what Premiere shows on the timeline.
 
+## After review: the live test in CI
+
+The live test failed in `ci-linux` on 4 of 9 runs: the model answered `"segments": []` and called
+the joined video one "visual journey", and once it wrote times as m.ss. Linux's decoder picks
+slightly different key frames (4.07, 7.07, 15.07, 24.07 s where Windows picks 4.57, 6.57, 15.57,
+24.57 s). Sent locally, CI's exact frames failed 1 time in 10, and Windows' frames 0 in 10.
+
+The prompt had an exit: "when the whole clip is one story there are no segments". It now asks for
+every story, never an empty list. A clip that is one story gives that one story, and the
+whole-clip rule in `parse_answer` drops it, the same rule as before, applied in code instead of
+asked of the model. It also says joined clips are never one story, and that times are seconds,
+never m.ss. After that: CI's frames 20 of 20, Windows' frames 10 of 10, and the single Earth clip
+still has no stories (its one whole-clip story is dropped) but keeps its markers.
+
 ## Review notes not taken
 
 - Recomputing pauses on a cache hit, or a new key for `full` mode: a hit has no pictures to

@@ -1028,9 +1028,9 @@ pub fn build_request(
              story longer than about three minutes is cut short at a sensible point. Footage \
              joined from unrelated clips (a cut to a different place, subject or kind of picture) \
              gives one story per clip, starting and ending where that clip does, even when one \
-             summary can describe them all together: such footage is never one story. Only when \
-             the whole clip is one continuous story does the summary say it, with no segments: \
-             never a segment that covers the whole clip. Each segment says what its \
+             summary can describe them all together: such footage is never one story. List every \
+             story as a segment, never an empty list: a clip that is one continuous story gets \
+             that one story, from where it starts to where it ends. Each segment says what its \
              story is in one short sentence with the key details (place, action, people, objects, \
              on-screen text), which the summary does not just repeat.\n\
              Then the markers (at most {}): the beats the stories are made of, each a point in \
@@ -1754,6 +1754,7 @@ mod tests {
         };
         assert!(instructions.contains("A fast montage of many short shots is one story"));
         assert!(instructions.contains("such footage is never one story"));
+        assert!(instructions.contains("never an empty list"));
         assert!(instructions.contains("never m.ss"));
         assert!(instructions.contains("never gets a marker"));
         assert!(
