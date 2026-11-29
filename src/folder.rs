@@ -544,7 +544,8 @@ mod run {
     /// and `Ok(None)` means it could not fit even then, so nothing was sent. A timeout, and an
     /// answer that came back but could not be read at all ([`crate::AiError::BadAnswer`]), count
     /// the whole bound as spent (either may have been billed, for an amount the error does not
-    /// carry); an answer read but unusable ([`Error::BadAnswer`]) counts its real usage; any other
+    /// carry); an answer read but unusable or declining the clip ([`Error::BadAnswer`],
+    /// [`Error::Declined`]) counts its real usage; any other
     /// failure spends nothing.
     ///
     /// [`crate::describe`] and [`crate::describe_with_tags`] are this with a budget without a
@@ -655,6 +656,14 @@ mod run {
             cancel,
             |done, total| on_stage(Stage::Frame { done, total }),
         ) {
+            // Nothing seen and nothing said: nothing to describe, and nothing to pay for.
+            Ok(Some(sampled))
+                if !sampled.frames.is_empty()
+                    && subtitles.is_empty()
+                    && frames::all_blank(&sampled.frames) =>
+            {
+                Err(Error::Blank)
+            }
             Ok(Some(sampled)) if !sampled.frames.is_empty() => {
                 crate::debug_frames::dump_if_on(
                     &crate::debug_frames::name_of(video),
@@ -727,10 +736,10 @@ mod run {
                     reservation.settle(bound);
                     return Err(Error::Ai(e));
                 }
-                Err(AiError::Cancelled) => return Err(Error::Cancelled),
-                Err(e) => return Err(Error::Ai(e)),
+                Err(e) => return Err(crate::ai_error(e)),
             };
             reservation.settle(options.model.cost_usd(response.usage));
+            crate::check_declined(&response)?;
             let answer = match vocabulary {
                 Some(vocabulary) => {
                     parse_combined_answer(&response, duration_s, vocabulary, options.moments)
@@ -852,7 +861,10 @@ mod run {
                                     *usage.lock().unwrap_or_else(|e| e.into_inner()) +=
                                         record.clip.usage;
                                 }
-                                ClipOutcome::Failed(Error::BadAnswer { usage: billed, .. }) => {
+                                ClipOutcome::Failed(
+                                    Error::BadAnswer { usage: billed, .. }
+                                    | Error::Declined { usage: billed, .. },
+                                ) => {
                                     *usage.lock().unwrap_or_else(|e| e.into_inner()) += *billed;
                                 }
                                 ClipOutcome::Failed(Error::Cancelled) => stop(Stop::Cancelled),
@@ -1759,6 +1771,129 @@ mod tests {
                 "{} spent",
                 budget.spent_usd()
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A clip the AI declines for what it shows fails on its own, with why and what it cost:
+        /// the run goes on to the next clip, the billed usage is counted, and a safety block (no
+        /// answer, nothing billed) is told apart from a refusal and from explicit content.
+        #[test]
+        fn a_declined_clip_fails_alone_and_says_why() {
+            type Answer = Result<crate::provider::AiResponse, crate::AiError>;
+            /// Answers each request with the next of its answers, shared by every worker.
+            struct Declining(Arc<Mutex<Vec<Answer>>>);
+            impl AiProvider for Declining {
+                fn complete(&self, _: &crate::provider::AiRequest, _: &AtomicBool) -> Answer {
+                    self.0.lock().expect("lock").remove(0)
+                }
+            }
+            let billed = AiUsage {
+                input_tokens: 3000,
+                output_tokens: 5,
+            };
+            let answer = |json: serde_json::Value, stop: &str| -> Answer {
+                Ok(crate::provider::AiResponse {
+                    json,
+                    stop_reason: stop.to_string(),
+                    usage: billed,
+                })
+            };
+            let (dir, videos) = folder(
+                "declined",
+                &[
+                    "rotated-90.mp4",
+                    "file_example_MOV_480_700kB.mov",
+                    "Short.Travel.Health.Views.file_example_WEBM_480_900KB.webm",
+                ],
+            );
+            let answers = Arc::new(Mutex::new(vec![
+                answer(
+                    serde_json::json!({"summary": "", "segments": [], "lang": "en",
+                        "explicit": true, "main": [], "distinct_parts": false}),
+                    "end_turn",
+                ),
+                answer(serde_json::Value::Null, "refusal"),
+                Err(crate::AiError::Declined(
+                    "Output blocked by content filtering policy".to_string(),
+                )),
+            ]));
+            let budget = Budget::new(None);
+            let run = Runner {
+                cache: None,
+                run: &RunOptions {
+                    jobs: 1,
+                    ..RunOptions::default()
+                },
+                options: &options(),
+                budget: &budget,
+                cancel: &AtomicBool::new(false),
+            }
+            .go(
+                &videos,
+                &|| -> Result<Box<dyn AiProvider>, Error> {
+                    Ok(Box::new(Declining(answers.clone())))
+                },
+                &|_| {},
+            );
+            assert_eq!(run.stopped, None, "a declined clip does not stop the run");
+            let whys: Vec<_> = run
+                .clips
+                .iter()
+                .map(|c| match c {
+                    ClipOutcome::Failed(Error::Declined { why, usage }) => (why.clone(), *usage),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                whys,
+                [
+                    (crate::Declined::Sexual, billed),
+                    (crate::Declined::Refused, billed),
+                    (
+                        crate::Declined::Blocked(
+                            "Output blocked by content filtering policy".to_string()
+                        ),
+                        AiUsage::default()
+                    ),
+                ]
+            );
+            assert_eq!(run.usage.input_tokens, 2 * billed.input_tokens);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A clip of one flat colour and no subtitles is never sent: nothing to describe.
+        #[test]
+        fn a_blank_clip_is_not_sent() {
+            struct Never;
+            impl AiProvider for Never {
+                fn complete(
+                    &self,
+                    _: &crate::provider::AiRequest,
+                    _: &AtomicBool,
+                ) -> Result<crate::provider::AiResponse, crate::AiError> {
+                    panic!("a blank clip must not be sent")
+                }
+            }
+            let (dir, videos) = folder("blank", &["black.mp4"]);
+            let budget = Budget::new(None);
+            let run = Runner {
+                cache: None,
+                run: &RunOptions::default(),
+                options: &options(),
+                budget: &budget,
+                cancel: &AtomicBool::new(false),
+            }
+            .go(
+                &videos,
+                &|| -> Result<Box<dyn AiProvider>, Error> { Ok(Box::new(Never)) },
+                &|_| {},
+            );
+            assert!(
+                matches!(run.clips[..], [ClipOutcome::Failed(Error::Blank)]),
+                "{:?}",
+                run.clips
+            );
+            assert_eq!(budget.spent_usd(), 0.0);
             let _ = std::fs::remove_dir_all(&dir);
         }
 

@@ -142,6 +142,10 @@ pub enum AiError {
     Rejected(String),
     /// The answer could not be read.
     BadAnswer(String),
+    /// The provider's safety system blocked the request or its answer (a content policy, not
+    /// the request's shape); the provider's own message. Not retried: the same frames would be
+    /// blocked again. [`crate::describe`] reports it as [`crate::Error::Declined`].
+    Declined(String),
     /// The job was cancelled during a wait.
     Cancelled,
 }
@@ -157,6 +161,9 @@ impl AiError {
             Self::Timeout => "No answer in time".to_string(),
             Self::Rejected(message) => message.clone(),
             Self::BadAnswer(_) => "The answer could not be read".to_string(),
+            Self::Declined(_) => {
+                "The provider's safety system blocked the request (content policy)".to_string()
+            }
             Self::Cancelled => "Cancelled".to_string(),
         }
     }
@@ -184,6 +191,23 @@ pub enum RetryReason {
     RateLimit,
     /// A temporary failure: the provider was overloaded or failed, or the network did.
     Temporary,
+}
+
+/// Whether an error message from a provider says its safety system blocked the content
+/// (Anthropic: "Output blocked by content filtering policy"; OpenAI: "… not allowed by our safety
+/// system", code `content_policy_violation`), as opposed to a request it could not take.
+pub(crate) fn is_policy_block(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "content filtering",
+        "content policy",
+        "content_policy",
+        "usage policy",
+        "usage policies",
+        "safety system",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
 }
 
 /// Something that answers [`AiRequest`]s. Blocking: runs on a worker thread. `cancel` is

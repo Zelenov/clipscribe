@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use crate::describe::{format_time, Frame, Model};
+use crate::describe::{format_time, Frame, Model, EXPLICIT_INSTRUCTION};
 use crate::provider::{AiContent, AiRequest, AiResponse};
 use crate::{Cue, SummaryLanguage};
 
@@ -27,9 +27,10 @@ pub fn moment_schema() -> Value {
         "type": "object",
         "properties": {
             "name": {"type": "string"},
-            "description": {"type": "string"}
+            "description": {"type": "string"},
+            "explicit": {"type": "boolean"}
         },
-        "required": ["name", "description"],
+        "required": ["name", "description", "explicit"],
         "additionalProperties": false
     })
 }
@@ -58,7 +59,8 @@ pub fn build_moment_request(
          there. You get frames around that time, each preceded by its time as t=m:ss{}.\n\
          Answer with a short name (a few words, plain text, fit for a marker label) and a \
          one-to-two sentence description of what is happening at that moment.\n\
-         Stay factual: describe only what is seen and said. Do not guess who people are.\n{}",
+         Stay factual: describe only what is seen and said. Do not guess who people are.\n\
+         {EXPLICIT_INSTRUCTION} leave the name and the description empty.\n{}",
         format_time(at_s),
         if has_subtitles {
             ", and nearby subtitles, which may be inaccurate"
@@ -164,6 +166,15 @@ mod tests {
         // instructions, then (label, jpeg) per frame
         assert_eq!(request.content.len(), 1 + 3 * 2);
         assert_eq!(request.schema, moment_schema());
+        assert!(
+            instructions.contains("explicit to true")
+                && instructions.contains("leave the name and the description empty"),
+            "{instructions}"
+        );
+        assert!(moment_schema()["required"]
+            .as_array()
+            .expect("required")
+            .contains(&json!("explicit")));
     }
 
     #[test]

@@ -186,6 +186,43 @@ pub enum Error {
     BadAnswer { reason: String, usage: AiUsage },
     /// [`Options::instructions`] is longer than `max` characters; nothing was sent.
     InstructionsTooLong { chars: usize, max: usize },
+    /// Every frame is one flat colour (a black, white or blank picture) and the clip has no
+    /// subtitles: there is nothing to describe. Found before any request: nothing was billed.
+    Blank,
+    /// The clip was not described because of what it shows; see [`Declined`]. `usage` is what
+    /// the request was billed for (zero when the provider blocked it before answering).
+    Declined { why: Declined, usage: AiUsage },
+}
+
+/// Why a clip was not described because of what it shows ([`Error::Declined`]). Not retried:
+/// the same frames get the same answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Declined {
+    /// The model reported sexual activity or pornographic nudity in the frames: such clips are
+    /// not described.
+    Sexual,
+    /// The model, or the provider's safety classifier, refused to describe the clip (an answer
+    /// with stop reason `refusal`: Anthropic's refusal, OpenAI's refusal or content filter,
+    /// Gemini's safety stop).
+    Refused,
+    /// The provider's safety system blocked the request as against its content policy, before
+    /// answering; the provider's own message, for the log.
+    Blocked(String),
+}
+
+impl Declined {
+    /// Why, in the words the failed list shows.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Sexual => "Not described: the clip shows sexual content".to_string(),
+            Self::Refused => {
+                "Not described: the AI declined this clip under its usage policy".to_string()
+            }
+            Self::Blocked(_) => {
+                "Not described: the AI provider's safety system blocked this clip".to_string()
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -205,11 +242,55 @@ impl std::fmt::Display for Error {
                 f,
                 "the instructions are {chars} characters, longer than the {max} limit; shorten them"
             ),
+            Self::Blank => f.write_str("the video is blank: every frame is one flat colour"),
+            Self::Declined { why, .. } => f.write_str(&why.reason()),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// What a failed clip was still billed for: an answer that came but could not be used, or
+    /// that declined the clip. `None` when no answer came (or, after [`AiError::Timeout`], when
+    /// it is unknown).
+    pub fn billed(&self) -> Option<AiUsage> {
+        match self {
+            Self::BadAnswer { usage, .. } | Self::Declined { usage, .. } => Some(*usage),
+            _ => None,
+        }
+    }
+}
+
+/// A failed request as an [`Error`]: a cancel is the job's, a safety block is the clip's.
+pub(crate) fn ai_error(error: AiError) -> Error {
+    match error {
+        AiError::Cancelled => Error::Cancelled,
+        AiError::Declined(message) => Error::Declined {
+            why: Declined::Blocked(message),
+            usage: AiUsage::default(),
+        },
+        e => Error::Ai(e),
+    }
+}
+
+/// [`Error::Declined`] when `response` declines the clip (see [`answer_declined`]); checked
+/// before the answer is parsed, since a declined answer may have no summary at all.
+pub(crate) fn check_declined(response: &provider::AiResponse) -> Result<(), Error> {
+    match answer_declined(response) {
+        Some(why) => {
+            log::warn!(
+                "ai: clip declined ({why:?}), stop reason {}",
+                response.stop_reason
+            );
+            Err(Error::Declined {
+                why,
+                usage: response.usage,
+            })
+        }
+        None => Ok(()),
+    }
+}
 
 /// The client for `options.model`'s provider; with a `gate`, pausing together with every other
 /// client sharing it (the workers of one folder run).
@@ -428,10 +509,8 @@ pub fn suggest_tags(
         duration_s,
     );
     add_instructions(&mut request, options.instructions.as_deref(), true);
-    let response = provider.complete(&request, cancel).map_err(|e| match e {
-        AiError::Cancelled => Error::Cancelled,
-        e => Error::Ai(e),
-    })?;
+    let response = provider.complete(&request, cancel).map_err(ai_error)?;
+    check_declined(&response)?;
     parse_tags_only_answer(&response, vocabulary, duration_s).map_err(|reason| Error::BadAnswer {
         reason,
         usage: response.usage,
@@ -536,10 +615,8 @@ fn describe_moment_with<'p>(
         .complete_notifying(&request, cancel, &mut |after, reason| {
             on_stage(Stage::Retrying { after, reason })
         })
-        .map_err(|e| match e {
-            AiError::Cancelled => Error::Cancelled,
-            e => Error::Ai(e),
-        })?;
+        .map_err(ai_error)?;
+    check_declined(&response)?;
     let moment = parse_moment_answer(&response).map_err(|reason| Error::BadAnswer {
         reason,
         usage: response.usage,
@@ -614,6 +691,104 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Unreadable(_))), "{result:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn answer(json: serde_json::Value, stop_reason: &str) -> provider::AiResponse {
+        provider::AiResponse {
+            json,
+            stop_reason: stop_reason.to_string(),
+            usage: AiUsage {
+                input_tokens: 3000,
+                output_tokens: 10,
+            },
+        }
+    }
+
+    #[test]
+    fn an_answer_reporting_explicit_content_declines_the_clip() {
+        let explicit = answer(
+            serde_json::json!({"summary": "", "segments": [], "explicit": true}),
+            "end_turn",
+        );
+        assert_eq!(answer_declined(&explicit), Some(Declined::Sexual));
+        // Even when the model wrote a summary anyway.
+        let described_anyway = answer(
+            serde_json::json!({"summary": "S", "segments": [], "explicit": true}),
+            "end_turn",
+        );
+        assert_eq!(answer_declined(&described_anyway), Some(Declined::Sexual));
+        let fine = answer(
+            serde_json::json!({"summary": "S", "segments": [], "explicit": false}),
+            "end_turn",
+        );
+        assert_eq!(answer_declined(&fine), None);
+        // An answer without the field (a caller's own schema) is not declined.
+        let no_field = answer(serde_json::json!({"summary": "S"}), "end_turn");
+        assert_eq!(answer_declined(&no_field), None);
+        assert_eq!(
+            check_declined(&explicit),
+            Err(Error::Declined {
+                why: Declined::Sexual,
+                usage: explicit.usage,
+            })
+        );
+        assert_eq!(check_declined(&fine), Ok(()));
+    }
+
+    #[test]
+    fn a_refusal_declines_the_clip_whatever_the_json() {
+        let refused = answer(serde_json::Value::Null, "refusal");
+        assert_eq!(answer_declined(&refused), Some(Declined::Refused));
+        let cut_off = answer(serde_json::Value::Null, "max_tokens");
+        assert_eq!(
+            answer_declined(&cut_off),
+            None,
+            "a bad answer, not declined"
+        );
+    }
+
+    #[test]
+    fn a_safety_block_is_a_declined_clip_with_nothing_billed() {
+        let error = ai_error(AiError::Declined(
+            "Output blocked by content filtering policy".to_string(),
+        ));
+        assert_eq!(
+            error,
+            Error::Declined {
+                why: Declined::Blocked("Output blocked by content filtering policy".to_string()),
+                usage: AiUsage::default(),
+            }
+        );
+        assert_eq!(error.billed(), Some(AiUsage::default()));
+        assert!(error.to_string().contains("safety system"), "{error}");
+        assert_eq!(ai_error(AiError::Cancelled), Error::Cancelled);
+        assert_eq!(ai_error(AiError::Timeout), Error::Ai(AiError::Timeout));
+    }
+
+    #[test]
+    fn every_decline_says_why_in_its_own_words() {
+        let reasons = [
+            Declined::Sexual.reason(),
+            Declined::Refused.reason(),
+            Declined::Blocked("x".to_string()).reason(),
+        ];
+        assert!(reasons[0].contains("sexual content"));
+        assert!(reasons[1].contains("usage policy"));
+        assert!(reasons[2].contains("safety system"));
+        assert!(
+            !reasons[2].contains('x'),
+            "the provider's message is for the log"
+        );
+        let billed = Error::Declined {
+            why: Declined::Sexual,
+            usage: AiUsage {
+                input_tokens: 5,
+                output_tokens: 1,
+            },
+        };
+        assert_eq!(billed.billed().map(|u| u.input_tokens), Some(5));
+        assert_eq!(Error::Blank.billed(), None);
+        assert!(Error::Blank.to_string().contains("blank"));
     }
 
     /// Whether this process holds `path` open (Linux: its open file descriptors).

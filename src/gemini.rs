@@ -216,6 +216,9 @@ fn classify(
                 .or(retry_after)
                 .unwrap_or(rate_limit_wait),
         ),
+        400 if provider::is_policy_block(&message) => {
+            Attempt::Done(Err(AiError::Declined(message)))
+        }
         500 | 502 | 503 | 504 => Attempt::Retry(format!("HTTP {status}: {message}")),
         _ => Attempt::Done(Err(AiError::Rejected(message))),
     }

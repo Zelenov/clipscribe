@@ -184,6 +184,9 @@ fn classify(
             Provider::OpenAi.label().to_string(),
         ))),
         429 => Attempt::RateLimited(retry_after.unwrap_or(rate_limit_wait)),
+        400 if code == "content_policy_violation" || provider::is_policy_block(&message) => {
+            Attempt::Done(Err(AiError::Declined(message)))
+        }
         500 | 502 | 503 | 504 => Attempt::Retry(format!("HTTP {status}: {message}")),
         _ => Attempt::Done(Err(AiError::Rejected(message))),
     }
@@ -347,6 +350,14 @@ mod tests {
         assert_eq!(response.usage.input_tokens, 100);
         assert_eq!(response.usage.output_tokens, 20);
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn an_image_blocked_by_the_safety_system_is_declined_not_retried() {
+        let body = r#"{"error":{"message":"Your input image may contain content that is not allowed by our safety system.","type":"invalid_request_error","code":"content_policy_violation"}}"#;
+        let (result, n) = complete(vec![http("400 Bad Request", "", body), ok()]);
+        assert!(matches!(result, Err(AiError::Declined(_))), "{result:?}");
+        assert_eq!(n, 1, "not sent again");
     }
 
     #[test]

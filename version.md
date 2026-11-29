@@ -1,3 +1,24 @@
+# 0.20.0
+## Added
+- Clips the AI will not describe for what they show now fail with their own error,
+  `Error::Declined { why, usage }`, instead of a vague bad answer: `Declined::Sexual` (the model
+  reports sexual activity or pornographic nudity; such clips are never described), `Refused` (the
+  model or the provider's safety classifier refused: Anthropic's and OpenAI's refusals, Gemini's
+  safety stops) or `Blocked` (the provider's safety system rejected the request: Anthropic's
+  content filtering, OpenAI's `content_policy_violation`). None is retried, and a folder run goes
+  on to the next clip. `Declined::reason()` gives the words to show.
+- `Error::Blank`: a clip whose every frame is one flat colour (black, white) and that has no
+  subtitles is not sent at all, so nothing is billed for it.
+- `Error::billed()`: what a failed clip was still billed for (`BadAnswer`, `Declined`); folder
+  runs and the CLI count a declined clip's cost.
+
+## Changed
+- Library: `Error` has two new variants (`Blank`, `Declined`) and `AiError` one (`Declined`): add
+  arms for them where you match exhaustively (frename: `failure_reason` and the batch result).
+  The answer schemas (`schema_for`, `combined_schema_for`, `moment_schema`) have a new required
+  `explicit` boolean, and every request with frames asks for it; code that builds its own request
+  should check `answer_declined(&response)` before parsing.
+
 # 0.19.1
 ## Fixed
 - A file that is not a video now always fails with GStreamer's reason (for example "Could not

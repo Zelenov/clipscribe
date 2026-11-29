@@ -181,6 +181,9 @@ fn classify(
             AiError::OutOfCredit(Provider::Anthropic.label().to_string()),
         )),
         400 if is_limit(&message) => Attempt::Done(Err(AiError::LimitReached(message))),
+        400 if provider::is_policy_block(&message) => {
+            Attempt::Done(Err(AiError::Declined(message)))
+        }
         429 => Attempt::RateLimited(retry_after.unwrap_or(rate_limit_wait)),
         500 | 502 | 503 | 529 => Attempt::Retry(format!("HTTP {status}: {message}")),
         _ => Attempt::Done(Err(AiError::Rejected(message))),
@@ -466,6 +469,33 @@ mod tests {
         );
         assert!(AiError::Rejected(String::new()).stops_job().is_none());
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_content_filter_block_is_declined_not_retried() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}"#;
+        let (result, n) = complete(vec![http("400 Bad Request", "", body), ok()]);
+        assert_eq!(
+            result,
+            Err(AiError::Declined(
+                "Output blocked by content filtering policy".to_string()
+            ))
+        );
+        assert_eq!(n, 1, "not sent again");
+        assert!(AiError::Declined(String::new()).stops_job().is_none());
+    }
+
+    /// A safety classifier or the model itself declining is a normal 200 with
+    /// `stop_reason: "refusal"` and often no content at all: the stop reason is kept for the
+    /// caller, not turned into "not JSON".
+    #[test]
+    fn a_refusal_keeps_its_stop_reason_and_usage() {
+        let body = r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":null},"usage":{"input_tokens":3000,"output_tokens":0}}"#;
+        let (result, _) = complete(vec![http("200 OK", "", body)]);
+        let response = result.expect("response");
+        assert_eq!(response.stop_reason, "refusal");
+        assert!(response.json.is_null());
+        assert_eq!(response.usage.input_tokens, 3000);
     }
 
     #[test]
