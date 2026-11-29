@@ -604,7 +604,13 @@ mod run {
             .iter()
             .flat_map(|shots| shots.shots.iter().skip(1).map(|shot| shot.start_s))
             .collect();
-        let pauses = crate::describe::find_pauses(&probes, subtitles, &cuts, duration_s);
+        // One picture per shot (mostly) cannot show a picture held: not looked for, so a file
+        // merged with this run keeps the pauses an earlier run measured.
+        let pauses = if options.frame_sampling == FrameSampling::Shots {
+            None
+        } else {
+            crate::describe::find_pauses(&probes, subtitles, &cuts, duration_s)
+        };
         let mut request = match vocabulary {
             Some(vocabulary) => build_combined_request(
                 options.model,

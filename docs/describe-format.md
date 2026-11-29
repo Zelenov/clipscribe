@@ -89,7 +89,7 @@ UTF-8 JSON, `application/json`. Next to the video it is `<video stem>.describe.j
 | `cuts` | | times of shot changes, in seconds |
 | `parts` | | stretches like chapters: they cover the video from 0 to `duration_s` without gaps or overlaps. AI makes them from a change of subject in the speech or of place or shot in the picture |
 | `moments` | | notable points or stretches. They may overlap each other and parts. From a run in `important` mode, the stretches are stories (each could be posted as a short video on its own) and the points their markers (one per scene, subject or montage shot, on the frame that makes the best screenshot) |
-| `pauses` | | `{start_s, end_s}` stretches with no speech and nothing new on screen, which can be cut out to make a story tighter, sorted. Measured from the subtitles and the frames; absent when the video had no subtitles |
+| `pauses` | | `{start_s, end_s}` stretches with no speech and nothing new on screen, which can be cut out to make a story tighter, sorted. Measured from the subtitles and the frames; absent when the video had no subtitles or was sampled by shots. Long videos (over about 8 minutes) are read too sparsely to find short pauses |
 | `people` | | the people the text talks about: seen, heard, or both |
 | `faces` | | every face found, with no identity. A crowd gives many faces and no people |
 | `texts` | | text in the picture: signs, lower thirds, logos, burned-in subtitles |

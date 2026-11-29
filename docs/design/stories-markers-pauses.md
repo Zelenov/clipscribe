@@ -43,8 +43,14 @@ New:
   description when empty, as for segments), the description emptied when it is the title; sorted,
   one per 0.5 s (the first kept), at most `MAX_FRAMES`.
 
-After the answer, in `describe_clip`, every marker moves to the nearest frame that was sent (two
-landing on one frame become one). The model can only judge frames it saw, so "the best
+After the answer, in `describe_clip`, every marker moves to a frame that was sent (two landing
+on one frame become one). Frames are labelled to the whole second (`t=0:04` for 4.57 s) and the
+model answers with the label, so a marker at a whole second goes to the nearest frame with that
+label; one with decimals (shot labels carry them) or with no frame of its label goes to the
+nearest frame (review round 3: nearest-number snapping put "4" on the frame at 3.57 s). At most
+20 markers (`MAX_MARKERS`, or one per frame sent), in the prompt and when reading: each costs
+40–80 output tokens, and the answer must fit the 4 000 tokens of Haiku, GPT-4.1 and Flash-Lite
+with the summary and up to 12 segments in any language (review round 4). The model can only judge frames it saw, so "the best
 screenshot" is one of them; with `--frames shots` those are mid-shot, never in a transition.
 
 ## Pauses
@@ -68,9 +74,10 @@ screenshot" is one of them; with `--frames shots` those are mid-shot, never in a
 The pictures are every candidate decoded, not only the frames sent: with key frames that is four
 per frame sent (every 0.5 s on a 30 s clip), with `--frames interval` the frames sent (every 2 s),
 with `--frames shots` the frames sent (mid-shot). Nothing extra is decoded, so pauses cost no time
-and no tokens. The price: key frames on clips over two minutes are more than 2 s apart, and so is
-`--frames interval` there, so long clips find no pauses; shots sampling rarely has two pictures
-in one shot. Fewer pauses, never wrong ones.
+and no tokens. The price: key frames on clips over about 8 minutes are more than 2 s apart (240 candidates at
+most), and `--frames interval` over 2 minutes, so long clips find fewer pauses or none. Fewer
+pauses, never wrong ones. `--frames shots` has mostly one picture per shot, so it does not look
+for pauses at all (`None`): a re-run with it keeps the pauses an earlier run wrote to the file.
 
 Measured on the test clips, the busiest cell's change from a picture 1.5 s earlier: a held frame
 0–1 grey levels; the slowly turning Earth 6–10 (its mean change only 0.004, which is why the

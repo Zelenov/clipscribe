@@ -4,9 +4,11 @@
   the clip's stories: the shortest stretches that each tell a coherent story and could be posted
   on their own; they may overlap, and joined clips come back as one story each.
 - `Description::markers` (`Marker { time_s, title, description }`): the beats of the stories, one
-  per scene or subject or montage shot, on the frame that makes the best screenshot.
+  per scene or subject or montage shot, on the frame that makes the best screenshot; at most 20
+  (`MAX_MARKERS`).
 - `Description::pauses` (`Pause { start_s, end_s }`): stretches with no speech and nothing new on
-  screen, measured from the subtitles and the frames; `None` without subtitles.
+  screen, measured from the subtitles and the frames; `None` without subtitles or with
+  `FrameSampling::Shots`.
 - The text output lists markers under their story and a `Pauses:` line; `--json` has `markers`
   and `pauses` (`null` when not looked for); the description file has markers as point `moments`
   and a new `pauses` list.

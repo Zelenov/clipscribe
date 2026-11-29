@@ -322,11 +322,14 @@ pub struct Marker {
 /// story tighter. Measured from the subtitles and the frames, never asked of the model: between
 /// two subtitle lines, where every picture read stays within a few grey levels of the first in
 /// every part of the frame. A pause never spans more than 2 s between two pictures read, or a
-/// cut, so clips over two minutes (fewer pictures read) find fewer pauses and
-/// [`FrameSampling::Shots`] few at all: fewer pauses, never wrong ones.
+/// cut, so long clips (fewer pictures read: over about 8 minutes with key frames, over 2 minutes
+/// with [`FrameSampling::Interval`]) find fewer pauses or none: fewer pauses, never wrong ones.
+/// [`FrameSampling::Shots`] reads too few pictures per shot, so it does not look for pauses.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pause {
+    /// Seconds: the first still picture read.
     pub start_s: f64,
+    /// Seconds: the last still picture read.
     pub end_s: f64,
 }
 
@@ -1027,7 +1030,8 @@ pub fn build_request(
              segments: never a segment that covers the whole clip. Each segment says what its \
              story is in one short sentence with the key details (place, action, people, objects, \
              on-screen text), which the summary does not just repeat.\n\
-             Then the markers: the beats the stories are made of, each a point in time (t_s) \
+             Then the markers (at most {}): the beats the stories are made of, each a point in \
+             time (t_s) \
              with a title (the same rule as a segment's, below) and one short sentence. One \
              marker per scene or subject (a story about an elephant and a hedgehog has one for \
              each animal; \"here is my food\" has one for \
@@ -1045,6 +1049,7 @@ pub fn build_request(
              main says it.",
             max_segments(duration_s),
             duration_s,
+            max_markers(frames.len()),
         ),
         // The original wording (before this mode existed); only the title and language sentence
         // that every request ends its answer instructions with comes after it.
@@ -1174,13 +1179,23 @@ pub fn parse_answer(
     })
 }
 
+/// At most this many markers in an answer: each costs 40–80 output tokens, and the answer must
+/// fit the smallest `max_answer_tokens` (4 000) with the summary and up to 12 segments, in any
+/// language.
+pub const MAX_MARKERS: usize = 20;
+
+/// The most markers a clip sent with `frames` frames gets: [`MAX_MARKERS`], or one per frame.
+fn max_markers(frames: usize) -> usize {
+    frames.clamp(1, MAX_MARKERS)
+}
+
 /// Markers closer together than this are one marker: the first is kept.
 const MARKER_MIN_GAP_S: f64 = 0.5;
 
 /// The markers of an answer about a clip `duration_s` long, in time order: those outside the
 /// clip or with neither title nor description dropped, a time a little past the end (the last
 /// frame's time rounded up) moved to the end, one per [`MARKER_MIN_GAP_S`], at most
-/// [`MAX_FRAMES`] (one per frame sent).
+/// [`MAX_MARKERS`].
 fn parse_markers(value: &Value, duration_s: f64) -> Vec<Marker> {
     let mut markers: Vec<Marker> = value
         .as_array()
@@ -1214,15 +1229,16 @@ fn parse_markers(value: &Value, duration_s: f64) -> Vec<Marker> {
     // Stable: of two markers at the same time, the model's first stays first and is kept.
     markers.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
     markers.dedup_by(|later, kept| later.time_s - kept.time_s < MARKER_MIN_GAP_S);
-    markers.truncate(MAX_FRAMES);
+    markers.truncate(MAX_MARKERS);
     markers
 }
 
 /// Move every marker of `description` to a frame it was made from (`frame_times`): the model
 /// can only judge a frame it saw, so a time between two frames is a guess. Each frame is sent
 /// labelled with its time in whole seconds (`t=0:04` for 4.57 s, see [`format_time`]), and the
-/// model answers with that label's number, so a marker goes to the nearest frame with the same
-/// label, and only when none has it to the nearest frame of all. Two markers that land on the
+/// model answers with that label's number, so a marker at a whole second goes to the nearest
+/// frame with the same label; one with decimals, or with no frame of its label, goes to the
+/// nearest frame of all. Two markers that land on the
 /// same frame become one, the first kept.
 #[cfg(feature = "frames")]
 pub(crate) fn snap_markers(description: &mut Description, frame_times: &[f64]) {
@@ -1235,11 +1251,14 @@ pub(crate) fn snap_markers(description: &mut Description, frame_times: &[f64]) {
         let nearest = |times: &mut dyn Iterator<Item = f64>| {
             times.min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
         };
+        // Only a whole second is a label; a time with decimals (from a shot's start or end in
+        // the frame's label, see `label_shots`) is a time of its own.
+        let whole = (t - t.round()).abs() < 0.05;
         let labelled = nearest(
             &mut frame_times
                 .iter()
                 .copied()
-                .filter(|f| label(*f) == label(t)),
+                .filter(|f| whole && label(*f) == label(t)),
         );
         marker.time_s = labelled
             .or_else(|| nearest(&mut frame_times.iter().copied()))
@@ -2022,6 +2041,61 @@ mod tests {
         let got: Vec<f64> = d.markers.iter().map(|m| m.time_s).collect();
         // 9 has no frame labelled 0:09: the nearest frame of all.
         assert_eq!(got, [3.57, 4.57, 6.57]);
+        // A time with decimals is not a label: 4.9 goes to the frame at 5.0, not to 4.05.
+        let mut d = Description {
+            summary: "x".to_string(),
+            markers: vec![Marker {
+                time_s: 4.9,
+                title: "Shot".to_string(),
+                description: String::new(),
+            }],
+            ..Description::default()
+        };
+        snap_markers(&mut d, &[4.05, 5.0]);
+        assert_eq!(d.markers[0].time_s, 5.0);
+    }
+
+    #[test]
+    fn markers_are_capped_in_the_request_and_the_answer() {
+        let frames: Vec<Frame> = (0..40)
+            .map(|i| Frame {
+                time_s: i as f64,
+                jpeg: vec![1],
+            })
+            .collect();
+        let request = build_request(
+            MODELS[0],
+            &frames,
+            &[],
+            40.0,
+            SummaryLanguage::English,
+            MomentsMode::Important,
+        );
+        let AiContent::Text(instructions) = &request.content[0] else {
+            panic!("instructions first");
+        };
+        assert!(instructions.contains("Then the markers (at most 20)"));
+        let few = build_request(
+            MODELS[0],
+            &frames[..3],
+            &[],
+            6.0,
+            SummaryLanguage::English,
+            MomentsMode::Important,
+        );
+        let AiContent::Text(instructions) = &few.content[0] else {
+            panic!("instructions first");
+        };
+        assert!(instructions.contains("Then the markers (at most 3)"));
+        let markers: Vec<Value> = (0..30)
+            .map(|i| json!({"t_s": i as f64, "title": format!("Beat {i}"), "description": ""}))
+            .collect();
+        let answer = response(
+            json!({"summary": "A montage.", "main": [], "segments": [], "markers": markers}),
+            "end_turn",
+        );
+        let d = parse_answer(&answer, 40.0, MomentsMode::Important).expect("description");
+        assert_eq!(d.markers.len(), MAX_MARKERS);
     }
 
     /// Fingerprints every half second from 0 to `end_s`: `still` holds one picture (all 100),
