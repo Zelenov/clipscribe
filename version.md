@@ -1,4 +1,4 @@
-# NEXT
+# 0.20.0
 ## Added
 - Stories, markers and pauses (#63). In `MomentsMode::Important` (the default) the segments are
   the clip's stories: the shortest stretches that each tell a coherent story and could be posted
