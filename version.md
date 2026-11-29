@@ -18,7 +18,8 @@
 - `important` mode no longer drops ranges that tile the clip, and its answer has `markers`
   instead of `distinct_parts`. A story that is the main range is dropped.
 - Clips described in `important` mode before are described again once (`--resume` cache key
-  `moments=stories`), since their answers have no markers.
+  `moments=stories`), since their answers have no markers. Clips cached in `full` mode keep their
+  entry and have no pauses (`null`) until described again with `--force`.
 
 # 0.19.1
 ## Fixed

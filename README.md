@@ -40,8 +40,9 @@ markers, and the pauses an editor can cut come out, even for clips with no speec
   each on the frame sent that makes the best screenshot. `important` mode only.
 - **Pauses** (`Description::pauses`, `Pause { start_s, end_s }`) are stretches with no speech and
   nothing new on screen, to cut out: measured from the subtitles and the frames already read, so
-  they cost nothing. `None` when the clip has no subtitles (silence cannot be told from speech
-  without them).
+  they cost nothing. A pause never spans more than 2 s between two pictures read, or a cut, so
+  clips over two minutes find fewer pauses and `FrameSampling::Shots` few at all. `None` when the
+  clip has no subtitles (silence cannot be told from speech without them).
 - A clip with a lead-in or lead-out gets a **main range** (`Description::main`, `"main"` in
   `--json`, `Main:` in the text output): the part an editor would keep, as a suggested In/Out.
   It is absent when the whole clip is usable, and never set in `full` mode.
@@ -77,8 +78,15 @@ let described = describe(video, &subtitles, &options, &AtomicBool::new(false), |
     eprintln!("{stage:?}"); // Frame { done, total }, then Asking { provider }; Retrying while it waits
 })?;
 println!("{}", described.description.summary);
-for moment in &described.description.segments {
-    println!("{:.0}–{:.0} s: {}", moment.start_s, moment.end_s, moment.description);
+for story in &described.description.segments {
+    println!("{:.0}–{:.0} s: {}", story.start_s, story.end_s, story.description);
+}
+for marker in &described.description.markers {
+    println!("  {:.0} s: {}", marker.time_s, marker.title);
+}
+if let Some(pauses) = &described.description.pauses {
+    // `None` when the clip has no subtitles.
+    println!("{} pauses", pauses.len());
 }
 println!("${:.4}", options.model.cost_usd(described.usage));
 ```
@@ -146,8 +154,9 @@ feature.
 ### Description file
 
 A described clip can be saved as `clip.describe.json` next to the video, in the format of
-[docs/describe-format.md](docs/describe-format.md): parts or moments with marker titles, the
-suggested In/Out, cuts, tags, and the picture's size and frame rate. Premiere and Resolve markers,
+[docs/describe-format.md](docs/describe-format.md): parts or moments with marker titles (stories
+with an end, markers as points), pauses, the suggested In/Out, cuts, tags, and the picture's size
+and frame rate. Premiere and Resolve markers,
 people's names and caption placement all read this one file.
 
 ```rust

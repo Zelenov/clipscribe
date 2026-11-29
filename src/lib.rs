@@ -826,8 +826,7 @@ mod tests {
             segments: vec![],
             main: None,
             lang: None,
-            markers: Vec::new(),
-            pauses: None,
+            ..Default::default()
         };
         let result = suggest_tags(
             &description,

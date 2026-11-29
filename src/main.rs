@@ -1223,7 +1223,8 @@ fn main_json(description: &clipscribe::Description) -> serde_json::Value {
 }
 
 /// The moments as text lines, in time order: each story (`0:00–0:12  Title: description`), the
-/// markers indented under it (`    0:05  Title: description`), then the pauses on one line.
+/// markers indented under it (`    0:05  Title: description`; one inside no story is not
+/// indented), then the pauses on one line.
 fn moment_lines(description: &clipscribe::Description) -> Vec<String> {
     let text = |title: &str, description: &str| {
         if description.is_empty() {
@@ -1249,11 +1250,16 @@ fn moment_lines(description: &clipscribe::Description) -> Vec<String> {
             )
         })
         .chain(description.markers.iter().map(|m| {
+            let in_story = description
+                .segments
+                .iter()
+                .any(|s| (s.start_s..=s.end_s).contains(&m.time_s));
             (
                 m.time_s,
                 1,
                 format!(
-                    "    {}  {}",
+                    "{}{}  {}",
+                    if in_story { "    " } else { "  " },
                     format_time(m.time_s),
                     text(&m.title, &m.description)
                 ),
@@ -1658,8 +1664,7 @@ mod tests {
                             .to_string(),
                     }],
                     lang: None,
-                    markers: Vec::new(),
-                    pauses: None,
+                    ..Default::default()
                 },
                 tags: Some(TagSuggestions {
                     tags: vec![
@@ -2031,7 +2036,7 @@ mod tests {
         assert_eq!(
             moment_lines(&described.clip.description),
             [
-                "    0:01  Boots",
+                "  0:01  Boots",
                 "  0:02\u{2013}0:20  Trail: A trail winds up a hill.",
                 "    0:09  Summit view: The valley opens up below.",
                 "  Pauses: 0:12\u{2013}0:14, 0:30\u{2013}0:33",

@@ -305,7 +305,9 @@ pub struct Segment {
 }
 
 /// A beat of a story: one scene or subject at a point in time, on the frame that makes the best
-/// screenshot of it. Only [`MomentsMode::Important`] gives markers.
+/// screenshot of it. Only [`MomentsMode::Important`] gives markers. Not the description file's
+/// [`crate::describe_file::Marker`], which holds any part or moment of the file (a marker becomes
+/// one of its point moments).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Marker {
     /// Where it is, in seconds: the time of one of the frames the description was made from.
@@ -1012,8 +1014,10 @@ pub fn build_request(
              on its own: it has a beginning and an end, and could be cut out and posted as a \
              short vertical video by itself. Judge it on both the pictures and what is said: is \
              what is said enough for a story, and does it flow? Stories may overlap, and they do \
-             not have to cover the clip. A story longer than about three minutes is cut short at \
-             a sensible point. Footage joined from unrelated clips gives one story per clip, \
+             not have to cover the clip. A fast montage of many short shots is one story that \
+             covers the whole montage (its shots are markers, below). A stretch with no speech \
+             and nothing happening inside a story does not end it: the editor can cut it out. A \
+             story longer than about three minutes is cut short at a sensible point. Footage joined from unrelated clips gives one story per clip, \
              starting and ending where that clip does. When the whole clip is one story, the \
              summary says it and there are no segments: never a segment that covers the whole \
              clip. Each segment says what its story is in one short sentence with the key \
@@ -1021,8 +1025,8 @@ pub fn build_request(
              not just repeat.\n\
              Then the markers: the beats the stories are made of, each a point in time (t_s) \
              with a title (the same rule as a segment's, below) and one short sentence. One \
-             marker per scene or subject (a story about \
-             an elephant and a hedgehog has one for each animal; \"here is my food\" has one for \
+             marker per scene or subject (a story about an elephant and a hedgehog has one for \
+             each animal; \"here is my food\" has one for \
              the food, maybe one for the face); in a fast montage, one per distinct shot. A \
              transition (a blur, wipe, fade or effect) never gets a marker. Put each marker at \
              the frame shown to you that would make the best screenshot of that beat, where it is \
@@ -1261,17 +1265,26 @@ const MIN_PAUSE_S: f64 = 1.5;
 #[cfg(feature = "frames")]
 const STILL_DIFF: f64 = 0.01;
 
+/// The longest gap between two pictures a pause may span, in seconds: what happens between two
+/// pictures further apart is not known (someone can walk through), so they end a pause. One
+/// every 2 s is `--frames interval` on a clip up to two minutes; key frames read one every
+/// 0.5 s on clips up to two minutes and less often on longer ones, so a long clip finds fewer
+/// pauses, never wrong ones.
+#[cfg(feature = "frames")]
+const MAX_PROBE_GAP_S: f64 = 2.05;
+
 /// The pauses of a clip `duration_s` long with `cues` (its subtitles): the stretches with no
 /// speech (between lines, [`SPEECH_MARGIN_S`] away from each) where the picture shows nothing new
 /// (every frame of `samples`, the fingerprints of the frames read from the clip, within
 /// [`STILL_DIFF`] of the stretch's first frame), at least [`MIN_PAUSE_S`] long. A pause runs from
-/// the first still frame to the last one: what lies between a frame and the next is not known,
-/// so it is never counted. `None` without cues: silence cannot be told from untranscribed
-/// speech.
+/// the first still frame to the last one, never past either; two neighbouring frames more than
+/// [`MAX_PROBE_GAP_S`] apart, or with one of `cuts` (shot changes, seconds) between them, end it.
+/// `None` without cues: silence cannot be told from untranscribed speech.
 #[cfg(feature = "frames")]
 pub(crate) fn find_pauses(
     samples: &[crate::FrameFingerprint],
     cues: &[Cue],
+    cuts: &[f64],
     duration_s: f64,
 ) -> Option<Vec<Pause>> {
     if cues.is_empty() {
@@ -1314,8 +1327,13 @@ pub(crate) fn find_pauses(
         for i in 1..=inside.len() {
             let still = i < inside.len() && {
                 let (a, b) = (&inside[first].fingerprint, &inside[i].fingerprint);
+                let (before, now) = (inside[i - 1].time_s, inside[i].time_s);
                 // `fingerprint_diff` says 0 for fingerprints it cannot compare: never still.
-                !a.is_empty() && a.len() == b.len() && fingerprint_diff(a, b) <= STILL_DIFF
+                !a.is_empty()
+                    && a.len() == b.len()
+                    && fingerprint_diff(a, b) <= STILL_DIFF
+                    && now - before <= MAX_PROBE_GAP_S
+                    && !cuts.iter().any(|cut| *cut > before && *cut <= now)
             };
             if !still {
                 let (from, to) = (inside[first].time_s, inside[i - 1].time_s);
@@ -1699,6 +1717,8 @@ mod tests {
         let AiContent::Text(instructions) = &important.content[0] else {
             panic!("instructions first");
         };
+        assert!(instructions.contains("A fast montage of many short shots is one story"));
+        assert!(instructions.contains("never gets a marker"));
         assert!(
             instructions.contains("the shortest stretch of the clip that tells a coherent story")
         );
@@ -2001,7 +2021,7 @@ mod tests {
     fn a_pause_is_silence_and_a_still_picture_together() {
         // Held picture 8–12 s; speech 0–7.5 and 12.5–20: the pause is the held frames.
         let samples = half_seconds(20.0, (8.0, 12.0));
-        let pauses = find_pauses(&samples, &[line(0.0, 7.5), line(12.5, 20.0)], 20.0);
+        let pauses = find_pauses(&samples, &[line(0.0, 7.5), line(12.5, 20.0)], &[], 20.0);
         assert_eq!(
             pauses,
             Some(vec![Pause {
@@ -2011,12 +2031,12 @@ mod tests {
         );
         // The same picture under speech is no pause; silence over a moving picture neither.
         assert_eq!(
-            find_pauses(&samples, &[line(0.0, 20.0)], 20.0),
+            find_pauses(&samples, &[line(0.0, 20.0)], &[], 20.0),
             Some(vec![])
         );
         let moving = half_seconds(20.0, (-1.0, -1.0));
         assert_eq!(
-            find_pauses(&moving, &[line(0.0, 7.5), line(12.5, 20.0)], 20.0),
+            find_pauses(&moving, &[line(0.0, 7.5), line(12.5, 20.0)], &[], 20.0),
             Some(vec![])
         );
     }
@@ -2026,7 +2046,7 @@ mod tests {
     fn a_pause_ends_where_the_speech_starts_and_short_ones_are_dropped() {
         // Held picture 2–15 s, a line at 9–10: two pauses, each cut back from the line.
         let samples = half_seconds(20.0, (2.0, 15.0));
-        let pauses = find_pauses(&samples, &[line(9.0, 10.0)], 20.0).expect("subtitles");
+        let pauses = find_pauses(&samples, &[line(9.0, 10.0)], &[], 20.0).expect("subtitles");
         assert_eq!(
             pauses,
             [
@@ -2043,7 +2063,7 @@ mod tests {
         // Held 4–5 s only: shorter than a pause.
         let samples = half_seconds(20.0, (4.0, 5.0));
         assert_eq!(
-            find_pauses(&samples, &[line(15.0, 16.0)], 20.0),
+            find_pauses(&samples, &[line(15.0, 16.0)], &[], 20.0),
             Some(vec![])
         );
     }
@@ -2060,16 +2080,37 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            find_pauses(&samples, &[line(19.0, 20.0)], 20.0),
+            find_pauses(&samples, &[line(19.0, 20.0)], &[], 20.0),
             Some(vec![])
         );
     }
 
     #[cfg(feature = "frames")]
     #[test]
+    fn pictures_far_apart_or_across_a_cut_end_a_pause() {
+        // The same picture every 10 s over a silent minute: what happened in between is unknown.
+        let sparse: Vec<crate::FrameFingerprint> = (0..=6)
+            .map(|i| crate::FrameFingerprint {
+                time_s: i as f64 * 10.0,
+                fingerprint: vec![100; 64],
+            })
+            .collect();
+        assert_eq!(
+            find_pauses(&sparse, &[line(60.0, 61.0)], &[], 61.0),
+            Some(vec![])
+        );
+        // Held 2–15 s with a cut at 9 s (two dark shots that look alike): two pauses, not one.
+        let samples = half_seconds(20.0, (2.0, 15.0));
+        let pauses = find_pauses(&samples, &[line(19.0, 20.0)], &[9.0], 20.0).expect("subtitles");
+        let spans: Vec<(f64, f64)> = pauses.iter().map(|p| (p.start_s, p.end_s)).collect();
+        assert_eq!(spans, [(2.0, 8.5), (9.0, 15.0)]);
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
     fn without_subtitles_pauses_are_not_looked_for() {
         assert_eq!(
-            find_pauses(&half_seconds(20.0, (0.0, 20.0)), &[], 20.0),
+            find_pauses(&half_seconds(20.0, (0.0, 20.0)), &[], &[], 20.0),
             None
         );
     }

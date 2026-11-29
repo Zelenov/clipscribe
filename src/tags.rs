@@ -527,8 +527,7 @@ mod tests {
             }],
             main: None,
             lang: None,
-            markers: Vec::new(),
-            pauses: None,
+            ..Default::default()
         };
         let request =
             build_tags_only_request(describe::MODELS[0], &description, &[], &vocabulary(), 10.0);
@@ -633,8 +632,7 @@ mod tests {
             segments: vec![],
             main: None,
             lang: None,
-            markers: Vec::new(),
-            pauses: None,
+            ..Default::default()
         };
         let from_frames = estimate_tags_usage(describe::MODELS[0], 60.0, 0, &vocabulary(), None);
         let from_description = estimate_tags_usage(
@@ -691,8 +689,7 @@ mod tests {
             segments: vec![],
             main: None,
             lang: None,
-            markers: Vec::new(),
-            pauses: None,
+            ..Default::default()
         };
         let request =
             build_tags_only_request(describe::MODELS[0], &description, &[], &vocabulary(), 10.0);

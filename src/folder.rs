@@ -599,7 +599,12 @@ mod run {
                 ..
             },
         ) = read_frames(video, subtitles, options.frame_sampling, cancel, on_stage)?;
-        let pauses = crate::describe::find_pauses(&probes, subtitles, duration_s);
+        // With shots, a pause never spans a cut: two shots alike in light can follow each other.
+        let cuts: Vec<f64> = shots
+            .iter()
+            .flat_map(|shots| shots.shots.iter().skip(1).map(|shot| shot.start_s))
+            .collect();
+        let pauses = crate::describe::find_pauses(&probes, subtitles, &cuts, duration_s);
         let mut request = match vocabulary {
             Some(vocabulary) => build_combined_request(
                 options.model,
@@ -2097,8 +2102,7 @@ mod tests {
                     summary: summary.to_string(),
                     segments: Vec::new(),
                     lang: None,
-                    markers: Vec::new(),
-                    pauses: None,
+                    ..Default::default()
                 },
                 ..clip.clone()
             }
@@ -2223,8 +2227,7 @@ mod tests {
                             summary: description_of(name).to_string(),
                             segments: Vec::new(),
                             lang: None,
-                            markers: Vec::new(),
-                            pauses: None,
+                            ..Default::default()
                         },
                         tags: None,
                         usage: AiUsage::default(),

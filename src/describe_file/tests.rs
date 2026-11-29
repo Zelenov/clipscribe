@@ -270,8 +270,7 @@ fn a_full_run_becomes_parts_that_cover_the_clip() {
         ],
         main: None,
         lang: Some("en".to_string()),
-        markers: Vec::new(),
-        pauses: None,
+        ..Default::default()
     };
     let file = DescribeFile::from_described(&description, facts(MomentsMode::Full));
     assert_eq!(file.problems(), Vec::<String>::new());
@@ -304,8 +303,7 @@ fn an_important_run_becomes_moments_with_usable_cuts_and_tags() {
             end_s: 28.0,
         }),
         lang: None,
-        markers: Vec::new(),
-        pauses: None,
+        ..Default::default()
     };
     let shots = Shots {
         shots: vec![
@@ -585,8 +583,7 @@ fn save_run_writes_next_to_the_video_and_keeps_user_edits() {
             segments: vec![segment(2.0, 4.0, title, "Something happens.")],
             main: None,
             lang: Some("en".to_string()),
-            markers: Vec::new(),
-            pauses: None,
+            ..Default::default()
         },
         tags: None,
         usage: crate::AiUsage::default(),
@@ -921,8 +918,7 @@ fn a_run_rounds_the_end_and_drops_stray_mentions() {
         ],
         main: None,
         lang: None,
-        markers: Vec::new(),
-        pauses: None,
+        ..Default::default()
     };
     let facts = RunFacts {
         duration_s: 10.0004,

@@ -134,7 +134,8 @@ pub enum By {
     User,
 }
 
-/// A part or a moment: a marker.
+/// A part or a moment: a marker. Not [`crate::Marker`], a story beat of a [`crate::Description`],
+/// which becomes a point moment here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
     pub id: String,
@@ -302,23 +303,26 @@ impl DescribeFile {
         // This run names no people, so a stray `@pN` from the model names no one.
         let plain = |text: &str| drop_unknown_mentions(text, &[]);
         let mut taken = HashSet::new();
-        let marker =
-            |taken: &mut HashSet<String>, start_s: f64, end_s: f64, title: &str, text: &str| {
-                let id = new_id(taken);
-                taken.insert(id.clone());
-                let title = marker_title(title, text);
-                Marker {
-                    id,
-                    by: By::Ai,
-                    start_s: round_ms(start_s),
-                    end_s: Some(round_ms(end_s)),
-                    description: (!text.trim().is_empty() && text.trim() != title)
-                        .then(|| plain(text.trim())),
-                    title: Some(title),
-                    color: None,
-                    extra: Extra::new(),
-                }
-            };
+        let marker = |taken: &mut HashSet<String>,
+                      start_s: f64,
+                      end_s: Option<f64>,
+                      title: &str,
+                      text: &str| {
+            let id = new_id(taken);
+            taken.insert(id.clone());
+            let title = marker_title(title, text);
+            Marker {
+                id,
+                by: By::Ai,
+                start_s: round_ms(start_s),
+                end_s: end_s.map(round_ms),
+                description: (!text.trim().is_empty() && text.trim() != title)
+                    .then(|| plain(text.trim())),
+                title: Some(title),
+                color: None,
+                extra: Extra::new(),
+            }
+        };
         let (parts, moments) = match facts.moments {
             MomentsMode::Full => {
                 let mut segments = description.segments.clone();
@@ -341,7 +345,7 @@ impl DescribeFile {
                     .enumerate()
                     .map(|(n, (start, s))| {
                         let end = starts.get(n + 1).map_or(duration_s, |(next, _)| *next);
-                        marker(&mut taken, *start, end, &s.title, &s.description)
+                        marker(&mut taken, *start, Some(end), &s.title, &s.description)
                     })
                     .collect();
                 (Some(parts), None)
@@ -354,19 +358,12 @@ impl DescribeFile {
                         let start = s.start_s.clamp(0.0, duration_s);
                         let end = s.end_s.clamp(0.0, duration_s);
                         (round_ms(end) > round_ms(start))
-                            .then(|| marker(&mut taken, start, end, &s.title, &s.description))
+                            .then(|| marker(&mut taken, start, Some(end), &s.title, &s.description))
                     })
                     .collect();
                 for m in &description.markers {
-                    let mut point = marker(
-                        &mut taken,
-                        m.time_s.clamp(0.0, duration_s),
-                        0.0,
-                        &m.title,
-                        &m.description,
-                    );
-                    point.end_s = None;
-                    moments.push(point);
+                    let start = m.time_s.clamp(0.0, duration_s);
+                    moments.push(marker(&mut taken, start, None, &m.title, &m.description));
                 }
                 sort_markers(&mut moments);
                 (None, Some(moments))

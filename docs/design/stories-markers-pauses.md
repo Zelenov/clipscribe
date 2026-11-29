@@ -11,8 +11,9 @@ the "moments that stand out" idea behind `important` mode (#10, #20,
 - **Stories** (the segments, `Description::segments`): each the shortest stretch that tells a
   coherent story on its own and could be cut out and posted as a short vertical video, judged on
   the pictures and the speech. They may overlap and need not cover the clip; a story longer than
-  about three minutes is cut short at a sensible point. Footage joined from unrelated clips gives
-  one story per clip.
+  about three minutes is cut short at a sensible point. A fast montage is one story covering it
+  (its shots are markers), and a silent, still stretch inside a story does not end it. Footage
+  joined from unrelated clips gives one story per clip.
 - **Markers** (`Description::markers: Vec<Marker>`, new): the beats of the stories, each a point
   in time with a title and a sentence. One per scene or subject; one per distinct shot in a fast
   montage; never on a transition; placed on the frame that makes the best screenshot.
@@ -58,13 +59,16 @@ screenshot" is one of them; with `--frames shots` those are mid-shot, never in a
    picture. Comparing with the run's first picture, not only the previous one, stops a slow drift
    from passing as still.
 3. A pause runs from the run's first picture to its last, and is kept when at least 1.5 s long
-   (`MIN_PAUSE_S`). The time between two pictures is not known, so it is never counted: a pause is
-   what can be cut safely.
+   (`MIN_PAUSE_S`). What happens between two pictures is not known, so two neighbouring pictures
+   more than 2.05 s apart (`MAX_PROBE_GAP_S`), or with a shot change between them (`--frames
+   shots`), end a run: a pause is what can be cut safely.
 
 The pictures are every candidate decoded, not only the frames sent: with key frames that is four
 per frame sent (every 0.5 s on a 30 s clip), with `--frames interval` the frames sent (every 2 s),
 with `--frames shots` the frames sent (mid-shot). Nothing extra is decoded, so pauses cost no time
-and no tokens.
+and no tokens. The price: key frames on clips over two minutes are more than 2 s apart, and so is
+`--frames interval` there, so long clips find no pauses; shots sampling rarely has two pictures
+in one shot. Fewer pauses, never wrong ones.
 
 Measured on the test clips (fingerprint change): a held frame 0.0000; the slowly turning Earth
 0.002 per 0.5 s and 0.007 over 4 s; the Mandelbrot zoom and the Game of Life 0.02–0.04 per 0.5 s,
@@ -162,7 +166,17 @@ on their own.
 - Marker descriptions often restate their story's sentence in other words. Not filtered: a
   literal check would not catch it, and the title alone is what Premiere shows on the timeline.
 
+## Review notes not taken
+
+- Recomputing pauses on a cache hit, or a new key for `full` mode: a hit has no pictures to
+  measure, and a new key would pay to describe every cached `full` clip again for pauses alone.
+  Noted in `version.md` instead.
+- Sending the measured pauses to the model as text: the prompt now says a silent, still stretch
+  does not end a story; sending them is a prompt change worth its own live check.
+- Sharing the markers/pauses JSON between the cache and `--json`: segments are written the same
+  way twice today; the two formats are allowed to drift (the cache has its own version).
+
 ## Follow-ups (filed as `idea`)
 
-- Silence from the sound track, so clips without subtitles get pauses too.
+- Silence from the sound track, so clips without subtitles get pauses too (#65).
 - frename: pauses get their own colour on the timeline (the issue's follow-up, frename's side).

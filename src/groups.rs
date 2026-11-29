@@ -808,8 +808,7 @@ mod tests {
                 summary: summary.to_string(),
                 segments: Vec::new(),
                 lang: None,
-                markers: Vec::new(),
-                pauses: None,
+                ..Default::default()
             },
             tags: None,
             usage: AiUsage::default(),
@@ -887,8 +886,7 @@ mod tests {
                     },
                 ],
                 lang: None,
-                markers: Vec::new(),
-                pauses: None,
+                ..Default::default()
             },
             ..clip(
                 "",
@@ -1203,8 +1201,7 @@ mod tests {
                     },
                 ],
                 lang: None,
-                markers: Vec::new(),
-                pauses: None,
+                ..Default::default()
             },
             ..cut.clone()
         };
