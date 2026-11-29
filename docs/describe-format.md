@@ -2,7 +2,7 @@
 
 Status: clipscribe reads, writes, checks and merges it (`clipscribe::describe_file`), and writes
 it from a description run (`describe_file::save_run`, `clipscribe --describe-file`). A run of
-today's clipscribe fills `summary`, `usable`, `parts` or `moments`, `cuts` and `tags`; people,
+today's clipscribe fills `summary`, `usable`, `parts` or `moments`, `pauses`, `cuts` and `tags`; people,
 faces and texts come with the `describe` service. Schema:
 [describe-format.schema.json](describe-format.schema.json).
 
@@ -37,6 +37,7 @@ video's CAPT file (the subtitles) and does not change it. It is for:
     {"id": "1qc62f", "by": "user", "start_s": 30.1, "end_s": 33.4, "title": "Lion", "color": "red"},
     {"id": "8vzk4d", "by": "user", "start_s": 38.0, "color": "green"}
   ],
+  "pauses": [{"start_s": 26.2, "end_s": 29.0}],
   "people": [
     {"id": "p1", "by": "user", "label": "a woman in a red jacket", "speaker": "1",
      "faces": ["f1", "f3"]},
@@ -87,7 +88,8 @@ UTF-8 JSON, `application/json`. Next to the video it is `<video stem>.describe.j
 | `in_out` | | the In and Out a person set: `start_s`, `end_s`, either one may be missing (the video's own start or end) |
 | `cuts` | | times of shot changes, in seconds |
 | `parts` | | stretches like chapters: they cover the video from 0 to `duration_s` without gaps or overlaps. AI makes them from a change of subject in the speech or of place or shot in the picture |
-| `moments` | | notable points or stretches. They may overlap each other and parts |
+| `moments` | | notable points or stretches. They may overlap each other and parts. From a run in `important` mode, the stretches are stories (each could be posted as a short video on its own) and the points their markers (one per scene, subject or montage shot, on the frame that makes the best screenshot) |
+| `pauses` | | `{start_s, end_s}` stretches with no speech and nothing new on screen, which can be cut out to make a story tighter, sorted. Measured from the subtitles and the frames; absent when the video had no subtitles |
 | `people` | | the people the text talks about: seen, heard, or both |
 | `faces` | | every face found, with no identity. A crowd gives many faces and no people |
 | `texts` | | text in the picture: signs, lower thirds, logos, burned-in subtitles |
@@ -137,8 +139,8 @@ where they keep them (the desktop app's file names and tag store), not here.
 
 ## Rules
 
-- **Absent or empty:** absent analysis (`summary`, `cuts`, `parts`, `moments`, `people`, `faces`,
-  `texts`, `tags`) means it was not done. `[]` means it was done and nothing was found. Absent
+- **Absent or empty:** absent analysis (`summary`, `cuts`, `parts`, `moments`, `pauses`, `people`,
+  `faces`, `texts`, `tags`) means it was not done. `[]` means it was done and nothing was found. Absent
   user data (`in_out`, `title`, `color`) means not set. `null` is never used.
 - **Times:** all are seconds of the video, from 0 to `duration_s`, with `end_s` after `start_s`.
   Lists of things in time are sorted by `start_s`, then `end_s`.
@@ -166,7 +168,7 @@ where they keep them (the desktop app's file names and tag store), not here.
     1 s is dropped, its time going to the part before it.
   - **People:** a new AI person whose faces overlap a kept person's faces in time and place is
     that person. Their faces are added and no new id is made.
-  - **Faces, texts, cuts, tags, `summary`, `usable`:** all from the new run. Analysis the new
+  - **Faces, texts, cuts, pauses, tags, `summary`, `usable`:** all from the new run. Analysis the new
     run did not do (absent) stays as it was, so a run without face tracking keeps the faces a
     person linked to someone; `usable` absent means the whole video, so it is always the new
     run's.

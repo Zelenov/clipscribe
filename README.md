@@ -5,8 +5,8 @@
 Describe what happens in video clips, and when, with Claude, ChatGPT or Gemini — a Rust crate
 ([frename](https://github.com/Zelenov/frename) uses it).
 
-A video file and its subtitles go in; a one-sentence summary and time-ranged key moments come
-out, even for clips with no speech.
+A video file and its subtitles go in; a one-sentence summary, the clip's stories, their beats as
+markers, and the pauses an editor can cut come out, even for clips with no speech.
 
 <br clear="left">
 
@@ -30,13 +30,18 @@ out, even for clips with no speech.
   starts and long lines' middles; only cue times are used, so any `Cue`s work.
 - One request goes to Claude (Anthropic), ChatGPT (OpenAI) or Gemini (Google); the answer is
   structured JSON, and moments outside the clip are dropped. Clips over 30 minutes are refused.
-- Moments (segments) default to **important** (`MomentsMode::Important`): none at all for a
-  static or uniform clip (the summary already covers it), one per clearly different or standout
-  part otherwise — never a moment that just tiles the timeline. `MomentsMode::Full` goes back to
-  always covering the whole clip in consecutive stretches. In `important` mode, ranges that
-  together cover almost the whole clip are dropped unless the model says the clip is made of
-  clearly different parts, a range that only repeats the summary is dropped, and so are ranges
-  that only fill in around the main range or cut it into parts.
+- Moments (segments) default to **stories** (`MomentsMode::Important`): each the shortest
+  stretch that tells a coherent story on its own and could be posted as a short video, judged on
+  the pictures and the speech. Stories may overlap; clips joined into one video come back as one
+  story each; a story that is (nearly) the whole clip, or the main range, is left out.
+  `MomentsMode::Full` goes back to covering the whole clip in consecutive stretches.
+- **Markers** (`Description::markers`, `Marker { time_s, title, description }`) are the beats of
+  the stories: one per scene or subject, one per shot of a fast montage, never on a transition,
+  each on the frame sent that makes the best screenshot. `important` mode only.
+- **Pauses** (`Description::pauses`, `Pause { start_s, end_s }`) are stretches with no speech and
+  nothing new on screen, to cut out: measured from the subtitles and the frames already read, so
+  they cost nothing. `None` when the clip has no subtitles (silence cannot be told from speech
+  without them).
 - A clip with a lead-in or lead-out gets a **main range** (`Description::main`, `"main"` in
   `--json`, `Main:` in the text output): the part an editor would keep, as a suggested In/Out.
   It is absent when the whole clip is usable, and never set in `full` mode.

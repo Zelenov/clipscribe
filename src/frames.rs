@@ -45,6 +45,10 @@ pub(crate) struct Sampled {
     pub(crate) shots: Option<Shots>,
     /// For each frame, the subtitle moment it was taken for, if any (same order as `frames`).
     pub(crate) cue_moments: Vec<Option<CueMoment>>,
+    /// The fingerprint of every picture decoded, sent or not, in time order: what pauses are
+    /// measured on ([`crate::describe::find_pauses`]). With key frames these are the candidates
+    /// (four per frame sent); otherwise the frames sent.
+    pub(crate) probes: Vec<crate::FrameFingerprint>,
 }
 
 /// The frames of the clip at `video` (open as `clip`, `duration_s` long) for `sampling`. With
@@ -427,15 +431,27 @@ impl Clip {
                 extras.push((pts, image, *moment));
             }
         }
+        // Before orientation: turning every picture the same way changes no difference between
+        // two of them, which is all pauses look at.
+        let grid: Vec<(f64, Vec<u8>)> = candidates
+            .iter()
+            .map(|(t, image)| (*t, fingerprint(image)))
+            .collect();
+        let scored: Vec<(f64, Vec<u8>, f64)> = extras
+            .iter()
+            .map(|(t, image, moment)| (*t, fingerprint(image), moment.bonus()))
+            .collect();
+        let mut probes: Vec<crate::FrameFingerprint> = grid
+            .iter()
+            .map(|(t, f)| (t, f))
+            .chain(scored.iter().map(|(t, f, _)| (t, f)))
+            .map(|(time_s, fingerprint)| crate::FrameFingerprint {
+                time_s: *time_s,
+                fingerprint: fingerprint.clone(),
+            })
+            .collect();
+        probes.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
         let chosen: Vec<(f64, image::RgbImage, Option<CueMoment>)> = if key_frames {
-            let grid: Vec<(f64, Vec<u8>)> = candidates
-                .iter()
-                .map(|(t, image)| (*t, fingerprint(image)))
-                .collect();
-            let scored: Vec<(f64, Vec<u8>, f64)> = extras
-                .iter()
-                .map(|(t, image, moment)| (*t, fingerprint(image), moment.bonus()))
-                .collect();
             let mut picks: Vec<(f64, image::RgbImage, Option<CueMoment>)> =
                 select_key_frames_with_extras(&grid, &scored, frame_budget)
                     .into_iter()
@@ -475,6 +491,7 @@ impl Clip {
             fingerprints,
             shots: None,
             cue_moments,
+            probes,
         }))
     }
 
@@ -512,6 +529,7 @@ impl Clip {
         Ok(Some(Sampled {
             cue_moments: vec![None; frames.len()],
             frames,
+            probes: fingerprints.clone(),
             fingerprints,
             shots: None,
         }))

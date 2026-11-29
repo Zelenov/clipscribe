@@ -575,6 +575,8 @@ mod run {
         /// One per frame in the request, in time order, for grouping.
         pub(crate) fingerprints: Vec<FrameFingerprint>,
         pub(crate) request: AiRequest,
+        /// The clip's pauses ([`crate::describe::find_pauses`]): measured here, not asked.
+        pub(crate) pauses: Option<Vec<crate::Pause>>,
     }
 
     /// Read `video`'s frames and build the request describing it (with tag suggestions from
@@ -593,9 +595,11 @@ mod run {
                 frames,
                 fingerprints,
                 shots,
+                probes,
                 ..
             },
         ) = read_frames(video, subtitles, options.frame_sampling, cancel, on_stage)?;
+        let pauses = crate::describe::find_pauses(&probes, subtitles, duration_s);
         let mut request = match vocabulary {
             Some(vocabulary) => build_combined_request(
                 options.model,
@@ -627,6 +631,7 @@ mod run {
             duration_s,
             fingerprints,
             request,
+            pauses,
         })
     }
 
@@ -693,6 +698,7 @@ mod run {
                 duration_s,
                 fingerprints,
                 request,
+                pauses,
             } = prepare(
                 video,
                 subtitles,
@@ -739,10 +745,13 @@ mod run {
                 None => parse_answer(&response, duration_s, options.moments)
                     .map(|description| (description, None)),
             };
-            let (description, tags) = answer.map_err(|reason| Error::BadAnswer {
+            let (mut description, tags) = answer.map_err(|reason| Error::BadAnswer {
                 reason,
                 usage: response.usage,
             })?;
+            let frame_times: Vec<f64> = fingerprints.iter().map(|f| f.time_s).collect();
+            crate::describe::snap_markers(&mut description, &frame_times);
+            description.pauses = pauses;
             Ok(Some(DescribedClip {
                 description,
                 tags,
@@ -1575,6 +1584,52 @@ mod tests {
             request_cost_bound(options.model, &prepared.request)
         }
 
+        /// The stitched test clip holds its last Earth frame from 8 s to 12 s. With speech around
+        /// that (0–7.5 s and 12.5–20 s) the held frame is the one pause; the fractal (12–20 s)
+        /// and the cells (20–28 s, no speech) move all the time, so they hold none.
+        #[test]
+        fn the_held_frame_of_the_stitched_clip_is_its_one_pause() {
+            let video = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/clips/stitched.mp4");
+            let line = |start: f64, end: f64| crate::Cue {
+                start: std::time::Duration::from_secs_f64(start),
+                end: std::time::Duration::from_secs_f64(end),
+                text: "line".to_string(),
+            };
+            let subtitles = [line(0.0, 7.5), line(12.5, 20.0)];
+            for frame_sampling in [FrameSampling::KeyFrames, FrameSampling::Interval] {
+                let options = Options {
+                    frame_sampling,
+                    ..options()
+                };
+                let prepared = prepare(
+                    &video,
+                    &subtitles,
+                    None,
+                    &options,
+                    &AtomicBool::new(false),
+                    &mut |_| {},
+                )
+                .expect("prepared");
+                let pauses = prepared.pauses.expect("looked for: there are subtitles");
+                assert_eq!(pauses.len(), 1, "{frame_sampling:?}: {pauses:?}");
+                let pause = pauses[0];
+                assert!(
+                    (7.7..=9.0).contains(&pause.start_s) && (9.9..=12.0).contains(&pause.end_s),
+                    "{frame_sampling:?}: {pause:?}"
+                );
+            }
+            let prepared = prepare(
+                &video,
+                &[],
+                None,
+                &options(),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .expect("prepared");
+            assert_eq!(prepared.pauses, None, "no subtitles: not looked for");
+        }
+
         /// An edit sampled by shots says which shot each frame is from; the same clip sampled by
         /// key frames, and so every other request, has no shot labels.
         #[cfg(target_os = "linux")]
@@ -2042,6 +2097,8 @@ mod tests {
                     summary: summary.to_string(),
                     segments: Vec::new(),
                     lang: None,
+                    markers: Vec::new(),
+                    pauses: None,
                 },
                 ..clip.clone()
             }
@@ -2166,6 +2223,8 @@ mod tests {
                             summary: description_of(name).to_string(),
                             segments: Vec::new(),
                             lang: None,
+                            markers: Vec::new(),
+                            pauses: None,
                         },
                         tags: None,
                         usage: AiUsage::default(),

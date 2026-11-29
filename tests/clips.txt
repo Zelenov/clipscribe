@@ -8,3 +8,8 @@ tests/clips/Short.Travel.Health.Views.file_example_WEBM_480_900KB.webm
 tests/clips/rotated-90.mp4
 # shots-edit.mp4: a 10 s edit with a dissolve and two cuts (see detect_shots_finds_the_cuts_and_the_dissolve_of_an_edit).
 tests/clips/shots-edit.mp4
+# stitched.mp4: three unrelated clips joined into one 28 s video, for stories (#63): the first 8 s of
+# the MP4 above with its last frame held 4 s more (a pause), 8 s of ffmpeg's mandelbrot source, 8 s
+# of its life source. Made with
+# ffmpeg -i tests/clips/file_example_MP4_480_1_5MG.mp4 -f lavfi -i "mandelbrot=size=480x270:rate=30" -f lavfi -i "life=s=120x68:r=10:mold=10:ratio=0.3:life_color=#40ff60:death_color=#202060,scale=480:270:flags=neighbor,fps=30" -filter_complex "[0:v]trim=0:8,setpts=PTS-STARTPTS,fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=4[a];[1:v]trim=0:8,setpts=PTS-STARTPTS,format=yuv420p,setsar=1[b];[2:v]trim=0:8,setpts=PTS-STARTPTS,format=yuv420p,setsar=1[c];[a][b][c]concat=n=3:v=1:a=0[v]" -map "[v]" -c:v libx264 -preset slow -crf 32 -pix_fmt yuv420p -movflags +faststart -an tests/clips/stitched.mp4
+tests/clips/stitched.mp4

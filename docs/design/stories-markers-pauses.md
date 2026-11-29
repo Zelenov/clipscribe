@@ -1,0 +1,168 @@
+# Stories, markers and pauses
+
+Issue #63. The owner explained what ranges and markers mean, and asked for pauses. This replaces
+the "moments that stand out" idea behind `important` mode (#10, #20,
+[important-moments-2.md](important-moments-2.md)).
+
+## What changes
+
+`MomentsMode::Important` (the default) now asks for:
+
+- **Stories** (the segments, `Description::segments`): each the shortest stretch that tells a
+  coherent story on its own and could be cut out and posted as a short vertical video, judged on
+  the pictures and the speech. They may overlap and need not cover the clip; a story longer than
+  about three minutes is cut short at a sensible point. Footage joined from unrelated clips gives
+  one story per clip.
+- **Markers** (`Description::markers: Vec<Marker>`, new): the beats of the stories, each a point
+  in time with a title and a sentence. One per scene or subject; one per distinct shot in a fast
+  montage; never on a transition; placed on the frame that makes the best screenshot.
+- **Pauses** (`Description::pauses: Option<Vec<Pause>>`, new): stretches with no speech and
+  nothing new on screen. Measured, not asked.
+
+`MomentsMode::Full` is unchanged: same prompt (pinned by an exact-string test), same answer, no
+markers. Pauses are measured in both modes, since they do not depend on the answer.
+
+## Rules in `parse_answer` (Important)
+
+Kept from #20:
+- merge adjacent segments with the same description;
+- drop a segment covering ≥ 90 % of the clip (`WHOLE_CLIP_FRACTION`): one story that is the whole
+  video says nothing the summary does not;
+- drop a segment the summary already says (literal containment, ≥ 20 characters);
+- read `main` (the suggested In/Out) as before.
+
+Dropped from #20: the tiling rule and `distinct_parts`. Stories of joined clips tile the video by
+design (the issue's own test), so "ranges that cover the clip collapse to the summary" would throw
+away exactly the right answer. `distinct_parts` existed only to excuse tiling, so it left the
+schema.
+
+New:
+- a segment that is the main range (overlap ≥ 90 % of their union) is dropped: `main` says it;
+- markers: `t_s` inside the clip (a little past the end becomes the end), a title (made from the
+  description when empty, as for segments), the description emptied when it is the title; sorted,
+  one per 0.5 s (the first kept), at most `MAX_FRAMES`.
+
+After the answer, in `describe_clip`, every marker moves to the nearest frame that was sent (two
+landing on one frame become one). The model can only judge frames it saw, so "the best
+screenshot" is one of them; with `--frames shots` those are mid-shot, never in a transition.
+
+## Pauses
+
+`find_pauses(samples, cues, duration_s)`:
+
+1. **No speech**: the gaps between subtitle lines, each line widened by 0.25 s on both sides
+   (`SPEECH_MARGIN_S`: lines are timed by hand or by speech recognition, neither exact to the
+   frame), plus before the first and after the last line.
+2. **Nothing new on screen**: inside each gap, runs of decoded pictures whose 8×8 luma
+   fingerprint stays within 0.01 (`STILL_DIFF`, mean absolute change / 255) of the run's first
+   picture. Comparing with the run's first picture, not only the previous one, stops a slow drift
+   from passing as still.
+3. A pause runs from the run's first picture to its last, and is kept when at least 1.5 s long
+   (`MIN_PAUSE_S`). The time between two pictures is not known, so it is never counted: a pause is
+   what can be cut safely.
+
+The pictures are every candidate decoded, not only the frames sent: with key frames that is four
+per frame sent (every 0.5 s on a 30 s clip), with `--frames interval` the frames sent (every 2 s),
+with `--frames shots` the frames sent (mid-shot). Nothing extra is decoded, so pauses cost no time
+and no tokens.
+
+Measured on the test clips (fingerprint change): a held frame 0.0000; the slowly turning Earth
+0.002 per 0.5 s and 0.007 over 4 s; the Mandelbrot zoom and the Game of Life 0.02–0.04 per 0.5 s,
+and a cut 0.18–0.55. The threshold sits between a picture at rest and anything that moves.
+
+**Without subtitles, pauses are not looked for** (`None`, absent in the file, `null` in
+`--json`). Without them silence cannot be told from untranscribed speech, and a talking head with
+no subtitles would be one long "pause". Detecting silence from the sound is a separate idea
+(issue filed, see below).
+
+## API
+
+- `Description` gains `markers` and `pauses`, and derives `Default`. Breaking for struct literals
+  → minor version (0.19 → 0.20), in `version.md` `## Changed`.
+- New `Marker {time_s, title, description}` and `Pause {start_s, end_s}` at the crate root.
+  `describe_file::Marker` (the file format's marker) keeps its name in its own module.
+- `schema_for(Important)` has `markers` instead of `distinct_parts`.
+- `DescribeFile` gains `pauses: Option<Vec<Span>>` (breaking for struct literals).
+- The cache key says `moments=stories` instead of `moments=important`, so clips described before
+  are described again (once) instead of coming back without markers.
+
+## Description file
+
+Stories become `moments` with `end_s`, markers point `moments` (as the issue proposed); `pauses`
+is a new top-level list of `{start_s, end_s}`, sorted, absent when not looked for and `[]` when
+none were found. Additive: the format stays version 1. `merge_run` takes the new run's pauses,
+or keeps the old ones when the new run did not look; `problems` checks they are inside the video
+and sorted.
+
+## Command line
+
+Text: stories as before, markers indented under them by time, pauses on one line:
+
+```
+  0:00–0:12  Earth at night: The night side of the Earth turns, city lights glowing.
+    0:05  City lights: Lights of Europe and Africa.
+  0:12–0:20  Fractal zoom: A colourful Mandelbrot fractal zooms in.
+  Pauses: 0:08–0:11
+```
+
+`--json`: `markers` (`t_s`, `title`, `description`) and `pauses` (a list, or `null` when not
+looked for) on every clip.
+
+## Cost
+
+The answer grows by the markers: about 25 output tokens each. Measured on the stitched clip below.
+
+## Test plan
+
+- Unit: stories that tile the video are kept; overlapping stories kept; a story equal to main
+  dropped; markers parsed, clamped, deduplicated, snapped; pauses from silence ∩ stillness, cut
+  back from speech, short ones dropped, slow drift not a pause, none without subtitles; file
+  mapping, merge and checks; cache round trip and old lines; CLI lines and JSON.
+- Clip (Linux CI): `tests/clips/stitched.mp4` with speech around its held frame has exactly that
+  one pause, with key frames and with interval sampling.
+- Live (`CLIPSCRIBE_LIVE_API_KEY`, Haiku): the stitched clip's stories come back as its three
+  source clips, each boundary within 2.5 s.
+
+`tests/clips/stitched.mp4` (28 s, 480×270, no sound) is made with ffmpeg, the command in
+`tests/clips.txt`: 0–8 s the rotating Earth of `file_example_MP4_480_1_5MG.mp4`, 8–12 s its last
+frame held, 12–20 s ffmpeg's `mandelbrot` source, 20–28 s its `life` source. The three sample
+clips in `tests/clips/` are one and the same Earth video, so they cannot be the "unrelated clips"
+on their own.
+
+## Decisions made without the owner
+
+- **Pauses are measured, not asked.** The model sees a frame every couple of seconds and has no
+  sound; subtitle gaps and fingerprints are exact, free and deterministic.
+- **No subtitles → no pauses** (see above), rather than guessing silence.
+- **A single kept story is not the main range.** `main` trims a lead-in/lead-out; a story is a
+  postable stretch. They stay separate fields; a story that *is* the main range is dropped as a
+  repeat.
+- **`full` stays as it is**: chapters for editors who want the whole timeline cut up; no markers
+  there, so its pinned prompt is untouched.
+- **The tiling rule and `distinct_parts` are removed** (see above).
+- **Markers are not required to sit inside a story.** A clip that is one story has no segments
+  (the whole-video rule) but still has beats.
+- **Markers snap to sent frames.** Without it a marker could sit between frames, mid-transition.
+- **The three-minute cap is in the prompt only.** Cutting a story in code would cut at an
+  arbitrary second, not "a sensible point".
+- **Library names**: `Marker` and `Pause`, the issue's words.
+- **The cache is invalidated once** for `important` runs (new key), because an old answer has no
+  markers and a different meaning of ranges.
+
+## Live check (Haiku 4.5, `tests/clips/stitched.mp4`, 14 key frames)
+
+- Without subtitles, three runs: all three gave exactly the three source clips as stories
+  (0:00–0:11, 0:12–0:19, 0:20–0:28), with one or two markers each, never on the cut. About 3 840
+  input and 320 output tokens, $0.0055 a run.
+- With a two-line `.srt` around the held frame ("This is our planet at night…", "And this is the
+  Mandelbrot set, zooming in forever."): pauses `0:08–0:11` (8.07–11.57 s), exactly the held
+  frame. The stories became two: the Earth, and the fractal and the cells together, because the
+  narration calls it all the Mandelbrot set. Judging on speech as well as pictures does that; the
+  live test runs without subtitles.
+- Marker descriptions often restate their story's sentence in other words. Not filtered: a
+  literal check would not catch it, and the title alone is what Premiere shows on the timeline.
+
+## Follow-ups (filed as `idea`)
+
+- Silence from the sound track, so clips without subtitles get pauses too.
+- frename: pauses get their own colour on the timeline (the issue's follow-up, frename's side).

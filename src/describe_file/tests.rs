@@ -25,6 +25,7 @@ const EXAMPLE: &str = r#"{
     {"id": "1qc62f", "by": "user", "start_s": 30.1, "end_s": 33.4, "title": "Lion", "color": "red"},
     {"id": "8vzk4d", "by": "user", "start_s": 38.0, "color": "green"}
   ],
+  "pauses": [{"start_s": 26.2, "end_s": 29.0}],
   "people": [
     {"id": "p1", "by": "user", "label": "a woman in a red jacket", "speaker": "1",
      "faces": ["f1", "f3"]},
@@ -115,6 +116,7 @@ fn base(duration_s: f64) -> DescribeFile {
         cuts: None,
         parts: None,
         moments: None,
+        pauses: None,
         people: None,
         faces: None,
         texts: None,
@@ -268,6 +270,8 @@ fn a_full_run_becomes_parts_that_cover_the_clip() {
         ],
         main: None,
         lang: Some("en".to_string()),
+        markers: Vec::new(),
+        pauses: None,
     };
     let file = DescribeFile::from_described(&description, facts(MomentsMode::Full));
     assert_eq!(file.problems(), Vec::<String>::new());
@@ -300,6 +304,8 @@ fn an_important_run_becomes_moments_with_usable_cuts_and_tags() {
             end_s: 28.0,
         }),
         lang: None,
+        markers: Vec::new(),
+        pauses: None,
     };
     let shots = Shots {
         shots: vec![
@@ -579,6 +585,8 @@ fn save_run_writes_next_to_the_video_and_keeps_user_edits() {
             segments: vec![segment(2.0, 4.0, title, "Something happens.")],
             main: None,
             lang: Some("en".to_string()),
+            markers: Vec::new(),
+            pauses: None,
         },
         tags: None,
         usage: crate::AiUsage::default(),
@@ -913,6 +921,8 @@ fn a_run_rounds_the_end_and_drops_stray_mentions() {
         ],
         main: None,
         lang: None,
+        markers: Vec::new(),
+        pauses: None,
     };
     let facts = RunFacts {
         duration_s: 10.0004,
@@ -975,4 +985,125 @@ fn round_4_edge_cases_keep_the_file_valid() {
 
     // A title made only of mentions is never empty.
     assert_eq!(marker_title("@p1", "@p1"), "Part");
+}
+
+#[test]
+fn stories_become_moments_with_an_end_their_markers_point_moments_and_pauses_a_list() {
+    let description = Description {
+        summary: "An elephant, then a hedgehog.".to_string(),
+        segments: vec![segment(
+            0.0,
+            12.0,
+            "Elephant",
+            "An elephant bathes in a river.",
+        )],
+        markers: vec![
+            crate::Marker {
+                time_s: 14.0,
+                title: "Hedgehog".to_string(),
+                description: "A hedgehog sniffs an apple.".to_string(),
+            },
+            crate::Marker {
+                time_s: 5.0,
+                title: "Trunk spray".to_string(),
+                description: String::new(),
+            },
+        ],
+        pauses: Some(vec![
+            crate::Pause {
+                start_s: 20.0,
+                end_s: 23.5,
+            },
+            crate::Pause {
+                start_s: 7.0,
+                end_s: 9.0,
+            },
+        ]),
+        ..Description::default()
+    };
+    let file = DescribeFile::from_described(&description, facts(MomentsMode::Important));
+    assert_eq!(file.problems(), Vec::<String>::new());
+    let moments = file.moments.as_ref().unwrap();
+    let got: Vec<(&str, f64, Option<f64>)> = moments
+        .iter()
+        .map(|m| (m.title.as_deref().unwrap_or(""), m.start_s, m.end_s))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Elephant", 0.0, Some(12.0)),
+            ("Trunk spray", 5.0, None),
+            ("Hedgehog", 14.0, None)
+        ]
+    );
+    assert_eq!(moments[1].description, None, "the title says it all");
+    let pauses: Vec<(f64, f64)> = file
+        .pauses
+        .iter()
+        .flatten()
+        .map(|p| (p.start_s, p.end_s))
+        .collect();
+    assert_eq!(pauses, [(7.0, 9.0), (20.0, 23.5)], "sorted");
+    let json = serde_json::to_value(&file).unwrap();
+    assert_eq!(
+        json["pauses"][0],
+        serde_json::json!({"start_s": 7.0, "end_s": 9.0})
+    );
+}
+
+#[test]
+fn pauses_not_looked_for_are_absent_and_none_found_is_an_empty_list() {
+    let mut description = Description {
+        summary: "A walk.".to_string(),
+        ..Description::default()
+    };
+    let file = DescribeFile::from_described(&description, facts(MomentsMode::Important));
+    assert!(serde_json::to_value(&file).unwrap().get("pauses").is_none());
+    description.pauses = Some(vec![]);
+    let file = DescribeFile::from_described(&description, facts(MomentsMode::Important));
+    assert_eq!(
+        serde_json::to_value(&file).unwrap()["pauses"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn a_run_without_pauses_keeps_the_old_ones_and_a_run_with_them_replaces_them() {
+    let span = |start_s: f64, end_s: f64| Span {
+        start_s,
+        end_s,
+        extra: Extra::new(),
+    };
+    let old = DescribeFile {
+        pauses: Some(vec![span(2.0, 4.0)]),
+        ..base(30.0)
+    };
+    assert_eq!(old.merge_run(base(30.0)).pauses, Some(vec![span(2.0, 4.0)]));
+    let new = DescribeFile {
+        pauses: Some(vec![]),
+        ..base(30.0)
+    };
+    assert_eq!(old.merge_run(new).pauses, Some(vec![]));
+}
+
+#[test]
+fn a_pause_outside_the_video_or_out_of_order_is_a_problem() {
+    let span = |start_s: f64, end_s: f64| Span {
+        start_s,
+        end_s,
+        extra: Extra::new(),
+    };
+    let file = DescribeFile {
+        pauses: Some(vec![span(5.0, 8.0), span(2.0, 4.0), span(20.0, 31.0)]),
+        ..base(30.0)
+    };
+    let problems = file.problems().join(
+        "
+",
+    );
+    assert!(problems.contains("pauses are not sorted"), "{problems}");
+    assert!(
+        problems.contains("pause 20–31 is not a stretch"),
+        "{problems}"
+    );
 }

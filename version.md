@@ -1,3 +1,25 @@
+# NEXT
+## Added
+- Stories, markers and pauses (#63). In `MomentsMode::Important` (the default) the segments are
+  the clip's stories: the shortest stretches that each tell a coherent story and could be posted
+  on their own; they may overlap, and joined clips come back as one story each.
+- `Description::markers` (`Marker { time_s, title, description }`): the beats of the stories, one
+  per scene or subject or montage shot, on the frame that makes the best screenshot.
+- `Description::pauses` (`Pause { start_s, end_s }`): stretches with no speech and nothing new on
+  screen, measured from the subtitles and the frames; `None` without subtitles.
+- The text output lists markers under their story and a `Pauses:` line; `--json` has `markers`
+  and `pauses` (`null` when not looked for); the description file has markers as point `moments`
+  and a new `pauses` list.
+
+## Changed
+- `Description` has two new fields, `markers` and `pauses`, and implements `Default`: code that
+  builds one needs them, or `..Description::default()` (frename: tests that build a
+  `Description`). `DescribeFile` has a new field `pauses` (`None` keeps the old file).
+- `important` mode no longer drops ranges that tile the clip, and its answer has `markers`
+  instead of `distinct_parts`. A story that is the main range is dropped.
+- Clips described in `important` mode before are described again once (`--resume` cache key
+  `moments=stories`), since their answers have no markers.
+
 # 0.19.1
 ## Fixed
 - A file that is not a video now always fails with GStreamer's reason (for example "Could not
