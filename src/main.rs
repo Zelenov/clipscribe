@@ -1235,41 +1235,45 @@ fn moment_lines(description: &clipscribe::Description) -> Vec<String> {
         }
     };
     let stories = &description.segments;
-    // Sorted by (where its group starts, a story before its markers, its own time).
-    let mut lines: Vec<(f64, u8, f64, String)> = stories
+    // Sorted by (where its group starts, which story it is, a story before its markers, its own
+    // time); a marker in no story is a group of its own.
+    let mut lines: Vec<(f64, usize, u8, f64, String)> = stories
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(n, s)| {
             let line = format!(
                 "  {}\u{2013}{}  {}",
                 format_time(s.start_s),
                 format_time(s.end_s),
                 text(&s.title, &s.description)
             );
-            (s.start_s, 0, s.start_s, line)
+            (s.start_s, n, 0, s.start_s, line)
         })
         .collect();
     for m in &description.markers {
         let story = stories
             .iter()
-            .filter(|s| (s.start_s..=s.end_s).contains(&m.time_s))
-            .min_by(|a, b| (a.end_s - a.start_s).total_cmp(&(b.end_s - b.start_s)));
-        let (group, indent) = match story {
-            Some(s) => (s.start_s, "    "),
-            None => (m.time_s, "  "),
+            .enumerate()
+            .filter(|(_, s)| (s.start_s..=s.end_s).contains(&m.time_s))
+            .min_by(|(_, a), (_, b)| (a.end_s - a.start_s).total_cmp(&(b.end_s - b.start_s)));
+        let (group, n, indent) = match story {
+            Some((n, s)) => (s.start_s, n, "    "),
+            None => (m.time_s, usize::MAX, "  "),
         };
         let line = format!(
             "{indent}{}  {}",
             format_time(m.time_s),
             text(&m.title, &m.description)
         );
-        lines.push((group, 1, m.time_s, line));
+        lines.push((group, n, 1, m.time_s, line));
     }
     lines.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
             .then(a.1.cmp(&b.1))
-            .then(a.2.total_cmp(&b.2))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.total_cmp(&b.3))
     });
-    let mut out: Vec<String> = lines.into_iter().map(|(_, _, _, line)| line).collect();
+    let mut out: Vec<String> = lines.into_iter().map(|(.., line)| line).collect();
     if let Some(pauses) = description.pauses.as_ref().filter(|p| !p.is_empty()) {
         let spans: Vec<String> = pauses
             .iter()
@@ -2080,6 +2084,21 @@ mod tests {
                 "  0:10\u{2013}0:20  Short",
                 "    0:15  Middle",
                 "  0:40  After",
+            ]
+        );
+        // Two stories that start together: each keeps its own markers.
+        let description = clipscribe::Description {
+            segments: vec![story(10.0, 30.0, "Long"), story(10.0, 15.0, "Short")],
+            markers: vec![marker(12.0, "In short"), marker(25.0, "Only in long")],
+            ..clipscribe::Description::default()
+        };
+        assert_eq!(
+            moment_lines(&description),
+            [
+                "  0:10\u{2013}0:30  Long",
+                "    0:25  Only in long",
+                "  0:10\u{2013}0:15  Short",
+                "    0:12  In short",
             ]
         );
     }

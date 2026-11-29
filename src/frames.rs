@@ -443,10 +443,10 @@ impl Clip {
             .collect();
         let mut probes: Vec<crate::FrameFingerprint> = grid
             .iter()
-            .map(|(t, f)| (t, f))
-            .chain(scored.iter().map(|(t, f, _)| (t, f)))
+            .map(|(t, f)| (*t, f))
+            .chain(scored.iter().map(|(t, f, _)| (*t, f)))
             .map(|(time_s, fingerprint)| crate::FrameFingerprint {
-                time_s: *time_s,
+                time_s,
                 fingerprint: fingerprint.clone(),
             })
             .collect();

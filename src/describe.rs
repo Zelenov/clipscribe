@@ -1036,7 +1036,8 @@ pub fn build_request(
              the frame shown to you that would make the best screenshot of that beat, where it is \
              most present and most detailed (often near the middle of it, not always: on a city \
              view where birds take off, where the birds fill the sky), never on a transition. \
-             Markers also go where there are no segments.\n\
+             Every story has at least one marker, and markers also go where there are no \
+             segments.\n\
              Finally, main: when the clip has a lead-in or lead-out around the one part an \
              editor would keep (setting up, walking into position, lowering the camera), a list \
              with that one part's start_s and end_s, the suggested In and Out; an empty list \
@@ -1217,25 +1218,32 @@ fn parse_markers(value: &Value, duration_s: f64) -> Vec<Marker> {
     markers
 }
 
-/// Move every marker of `description` to the nearest of `frame_times` (the frames the
-/// description was made from): the model can only judge a frame it saw, so a time between two
-/// frames is a guess. Two markers that land on the same frame become one, the first kept.
+/// Move every marker of `description` to a frame it was made from (`frame_times`): the model
+/// can only judge a frame it saw, so a time between two frames is a guess. Each frame is sent
+/// labelled with its time in whole seconds (`t=0:04` for 4.57 s, see [`format_time`]), and the
+/// model answers with that label's number, so a marker goes to the nearest frame with the same
+/// label, and only when none has it to the nearest frame of all. Two markers that land on the
+/// same frame become one, the first kept.
 #[cfg(feature = "frames")]
 pub(crate) fn snap_markers(description: &mut Description, frame_times: &[f64]) {
     if frame_times.is_empty() {
         return;
     }
+    let label = |t: f64| format_time(t);
     for marker in &mut description.markers {
-        let nearest = frame_times
-            .iter()
-            .copied()
-            .min_by(|a, b| {
-                (a - marker.time_s)
-                    .abs()
-                    .total_cmp(&(b - marker.time_s).abs())
-            })
-            .unwrap_or(marker.time_s);
-        marker.time_s = nearest;
+        let t = marker.time_s;
+        let nearest = |times: &mut dyn Iterator<Item = f64>| {
+            times.min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+        };
+        let labelled = nearest(
+            &mut frame_times
+                .iter()
+                .copied()
+                .filter(|f| label(*f) == label(t)),
+        );
+        marker.time_s = labelled
+            .or_else(|| nearest(&mut frame_times.iter().copied()))
+            .unwrap_or(t);
     }
     description
         .markers
@@ -1280,12 +1288,12 @@ const MAX_PROBE_GAP_S: f64 = 2.05;
 
 /// The pauses of a clip `duration_s` long with `cues` (its subtitles): the stretches with no
 /// speech (between lines, [`SPEECH_MARGIN_S`] away from each) where the picture shows nothing new
-/// (every one of `probes`, the fingerprints of the pictures read from the clip, within
-/// [`STILL_CELL_DIFF`] of the stretch's first picture in every cell), at least [`MIN_PAUSE_S`]
-/// long. A pause runs from
-/// the first still frame to the last one, never past either; two neighbouring frames more than
-/// [`MAX_PROBE_GAP_S`] apart, or with one of `cuts` (shot changes, seconds) between them, end it.
-/// `None` without cues: silence cannot be told from untranscribed speech.
+/// (every one of `probes`, the fingerprints of the pictures read from the clip, in time order,
+/// within [`STILL_CELL_DIFF`] of the stretch's first picture in every cell), at least
+/// [`MIN_PAUSE_S`] long. A pause runs from the first still picture to the last one, never past
+/// either; two neighbouring pictures more than [`MAX_PROBE_GAP_S`] apart, or with one of `cuts`
+/// (shot changes, seconds) between them, end it. `None` without cues: silence cannot be told
+/// from untranscribed speech, so an empty list of cues means "not looked for".
 #[cfg(feature = "frames")]
 pub(crate) fn find_pauses(
     probes: &[crate::FrameFingerprint],
@@ -1317,8 +1325,6 @@ pub(crate) fn find_pauses(
     if from < duration_s {
         silences.push((from, duration_s));
     }
-    let mut probes: Vec<&crate::FrameFingerprint> = probes.iter().collect();
-    probes.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
     let mut pauses = Vec::new();
     for (start, end) in silences {
         if end - start < MIN_PAUSE_S {
@@ -1326,7 +1332,6 @@ pub(crate) fn find_pauses(
         }
         let inside: Vec<&crate::FrameFingerprint> = probes
             .iter()
-            .copied()
             .filter(|s| s.time_s >= start && s.time_s <= end)
             .collect();
         let mut first = 0;
@@ -1993,6 +1998,30 @@ mod tests {
             .map(|m| (m.time_s, m.title.as_str()))
             .collect();
         assert_eq!(got, [(0.0, "at 0.9"), (4.0, "at 4.4"), (8.0, "at 9")]);
+    }
+
+    /// Frames are labelled to the whole second (`t=0:04` for 4.57 s) and the model answers with
+    /// the label: a marker at 3 and one at 4 are the frames labelled 0:03 and 0:04, not the frame
+    /// at 3.57 that is nearest to both numbers.
+    #[cfg(feature = "frames")]
+    #[test]
+    fn a_marker_goes_to_the_frame_with_its_label() {
+        let mut d = Description {
+            summary: "x".to_string(),
+            markers: [3.0, 4.0, 9.0]
+                .into_iter()
+                .map(|time_s| Marker {
+                    time_s,
+                    title: format!("at {time_s}"),
+                    description: String::new(),
+                })
+                .collect(),
+            ..Description::default()
+        };
+        snap_markers(&mut d, &[0.07, 3.57, 4.57, 6.57]);
+        let got: Vec<f64> = d.markers.iter().map(|m| m.time_s).collect();
+        // 9 has no frame labelled 0:09: the nearest frame of all.
+        assert_eq!(got, [3.57, 4.57, 6.57]);
     }
 
     /// Fingerprints every half second from 0 to `end_s`: `still` holds one picture (all 100),
