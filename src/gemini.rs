@@ -255,9 +255,10 @@ fn parse_message(json: &Value) -> Result<AiResponse, AiError> {
     let stop_reason = match candidate["finishReason"].as_str().unwrap_or_default() {
         "STOP" | "" => "end_turn",
         "MAX_TOKENS" => "max_tokens",
-        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "RECITATION" | "IMAGE_SAFETY" => {
-            "refusal"
-        }
+        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => "refusal",
+        // Quoting known text (a film's dialogue in its subtitles) is not a refusal of the clip's
+        // content: it stays a failed answer, not `Declined`.
+        "RECITATION" => "recitation",
         other => other,
     }
     .to_string();
@@ -435,6 +436,25 @@ mod tests {
             r#"{"candidates":[{"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":50}}"#;
         let (result, _) = complete(vec![http("200 OK", "", stopped)]);
         assert_eq!(result.expect("response").stop_reason, "refusal");
+    }
+
+    #[test]
+    fn a_400_naming_the_content_policy_is_declined_not_retried() {
+        let body = r#"{"error":{"code":400,"message":"The request was blocked because it violates the content policy.","status":"INVALID_ARGUMENT"}}"#;
+        let (result, n) = complete(vec![http("400 Bad Request", "", body)]);
+        assert!(matches!(result, Err(AiError::Declined(_))), "{result:?}");
+        assert_eq!(n, 1, "not sent again");
+        let other = r#"{"error":{"code":400,"message":"Invalid JSON payload received.","status":"INVALID_ARGUMENT"}}"#;
+        let (result, _) = complete(vec![http("400 Bad Request", "", other)]);
+        assert!(matches!(result, Err(AiError::Rejected(_))), "{result:?}");
+    }
+
+    /// Quoting known text (a film's dialogue) is not a refusal of what the clip shows.
+    #[test]
+    fn recitation_is_not_a_refusal() {
+        let body = r#"{"candidates":[{"finishReason":"RECITATION"}],"usageMetadata":{"promptTokenCount":50}}"#;
+        let (result, _) = complete(vec![http("200 OK", "", body)]);
+        assert_eq!(result.expect("response").stop_reason, "recitation");
     }
 
     #[test]

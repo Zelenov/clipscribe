@@ -570,7 +570,7 @@ const BLANK_LUMA_SPREAD: f64 = 4.0;
 
 /// Whether every frame is one flat colour — a black, white or blank picture with nothing to
 /// describe. A frame that cannot be decoded is not blank (the request decides about it).
-pub fn all_blank(frames: &[Frame]) -> bool {
+pub(crate) fn all_blank(frames: &[Frame]) -> bool {
     !frames.is_empty()
         && frames.iter().all(|frame| {
             image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg)

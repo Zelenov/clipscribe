@@ -242,7 +242,9 @@ impl std::fmt::Display for Error {
                 f,
                 "the instructions are {chars} characters, longer than the {max} limit; shorten them"
             ),
-            Self::Blank => f.write_str("the video is blank: every frame is one flat colour"),
+            Self::Blank => f.write_str(
+                "the video is blank (every frame is one flat colour) and has no subtitles:                  nothing to describe",
+            ),
             Self::Declined { why, .. } => f.write_str(&why.reason()),
         }
     }
@@ -252,11 +254,17 @@ impl std::error::Error for Error {}
 
 impl Error {
     /// What a failed clip was still billed for: an answer that came but could not be used, or
-    /// that declined the clip. `None` when no answer came (or, after [`AiError::Timeout`], when
-    /// it is unknown).
+    /// that declined the clip. `None` when no answer came — including a request the provider's
+    /// safety system blocked ([`Declined::Blocked`]) — or, after [`AiError::Timeout`], when it
+    /// is unknown.
     pub fn billed(&self) -> Option<AiUsage> {
         match self {
-            Self::BadAnswer { usage, .. } | Self::Declined { usage, .. } => Some(*usage),
+            Self::BadAnswer { usage, .. } => Some(*usage),
+            Self::Declined {
+                why: Declined::Blocked(_),
+                ..
+            } => None,
+            Self::Declined { usage, .. } => Some(*usage),
             _ => None,
         }
     }
@@ -266,10 +274,15 @@ impl Error {
 pub(crate) fn ai_error(error: AiError) -> Error {
     match error {
         AiError::Cancelled => Error::Cancelled,
-        AiError::Declined(message) => Error::Declined {
-            why: Declined::Blocked(message),
-            usage: AiUsage::default(),
-        },
+        AiError::Declined(message) => {
+            // Not in the error's text (that says only "blocked"): the provider's own words are
+            // how a misread 400 would be found.
+            log::warn!("ai: request blocked by the provider's safety system: {message}");
+            Error::Declined {
+                why: Declined::Blocked(message),
+                usage: AiUsage::default(),
+            }
+        }
         e => Error::Ai(e),
     }
 }
@@ -759,7 +772,7 @@ mod tests {
                 usage: AiUsage::default(),
             }
         );
-        assert_eq!(error.billed(), Some(AiUsage::default()));
+        assert_eq!(error.billed(), None, "no answer came: nothing billed");
         assert!(error.to_string().contains("safety system"), "{error}");
         assert_eq!(ai_error(AiError::Cancelled), Error::Cancelled);
         assert_eq!(ai_error(AiError::Timeout), Error::Ai(AiError::Timeout));

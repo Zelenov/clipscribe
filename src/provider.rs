@@ -352,6 +352,27 @@ pub(crate) fn retry_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_content_policy_message_is_a_policy_block() {
+        for blocked in [
+            "Output blocked by content filtering policy",
+            "Your input image may contain content that is not allowed by our safety system.",
+            "The request was blocked because it violates the content policy.",
+            "This request violates our usage policies.",
+        ] {
+            assert!(is_policy_block(blocked), "{blocked}");
+        }
+        for other in [
+            "messages: field required",
+            "image too large",
+            "prompt is too long: 250000 tokens > 200000 maximum",
+            "Invalid JSON payload received.",
+            "max_tokens: must be at most 64000",
+        ] {
+            assert!(!is_policy_block(other), "{other}");
+        }
+    }
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 

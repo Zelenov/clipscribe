@@ -657,11 +657,7 @@ mod run {
             |done, total| on_stage(Stage::Frame { done, total }),
         ) {
             // Nothing seen and nothing said: nothing to describe, and nothing to pay for.
-            Ok(Some(sampled))
-                if !sampled.frames.is_empty()
-                    && subtitles.is_empty()
-                    && frames::all_blank(&sampled.frames) =>
-            {
+            Ok(Some(sampled)) if subtitles.is_empty() && frames::all_blank(&sampled.frames) => {
                 Err(Error::Blank)
             }
             Ok(Some(sampled)) if !sampled.frames.is_empty() => {
@@ -861,11 +857,9 @@ mod run {
                                     *usage.lock().unwrap_or_else(|e| e.into_inner()) +=
                                         record.clip.usage;
                                 }
-                                ClipOutcome::Failed(
-                                    Error::BadAnswer { usage: billed, .. }
-                                    | Error::Declined { usage: billed, .. },
-                                ) => {
-                                    *usage.lock().unwrap_or_else(|e| e.into_inner()) += *billed;
+                                ClipOutcome::Failed(e) if e.billed().is_some() => {
+                                    *usage.lock().unwrap_or_else(|e| e.into_inner()) +=
+                                        e.billed().unwrap_or_default();
                                 }
                                 ClipOutcome::Failed(Error::Cancelled) => stop(Stop::Cancelled),
                                 ClipOutcome::Failed(Error::Ai(e)) => {

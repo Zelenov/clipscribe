@@ -9,7 +9,8 @@
   on to the next clip. `Declined::reason()` gives the words to show.
 - `Error::Blank`: a clip whose every frame is one flat colour (black, white) and that has no
   subtitles is not sent at all, so nothing is billed for it.
-- `Error::billed()`: what a failed clip was still billed for (`BadAnswer`, `Declined`); folder
+- `Error::billed()`: what a failed clip was still billed for (`BadAnswer`, and `Declined` other
+  than `Blocked`, which got no answer); folder
   runs and the CLI count a declined clip's cost.
 
 ## Changed
