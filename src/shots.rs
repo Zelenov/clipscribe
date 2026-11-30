@@ -237,6 +237,54 @@ pub fn find_shots<F: AsRef<[u8]>>(frames: &[F], times_s: &[f64], end_s: f64) -> 
     Shots { shots, transitions }
 }
 
+/// Seconds between the two pictures [`shot_activity`] compares: long enough that slow but real
+/// change (a pan, people walking) shows, and the same whatever the frame rate.
+#[cfg(any(feature = "frames", test))]
+const ACTIVITY_STEP_S: f64 = 0.5;
+
+/// How busy each shot of `shots` is: the mean change (percent, as [`mad`]) between pictures
+/// [`ACTIVITY_STEP_S`] apart inside it. `frames` and `times_s` are those [`find_shots`] was
+/// given. A shot shorter than that step scores its change from first to last frame; one with a
+/// single frame scores 0.
+#[cfg(any(feature = "frames", test))]
+pub(crate) fn shot_activity<F: AsRef<[u8]>>(
+    frames: &[F],
+    times_s: &[f64],
+    shots: &Shots,
+) -> Vec<f32> {
+    let n = frames.len().min(times_s.len());
+    shots
+        .shots
+        .iter()
+        .map(|shot| {
+            // `times_s` is in order, so the shot's frames are one run of indices.
+            let times = &times_s[..n];
+            let from = times.partition_point(|t| *t < shot.start_s);
+            let to = times.partition_point(|t| *t < shot.end_s).max(from);
+            let inside = from..to;
+            if inside.is_empty() {
+                return 0.0;
+            }
+            let (first, last) = (from, to - 1);
+            let mut changes = Vec::new();
+            let mut later = first;
+            for i in inside {
+                while later < last && times_s[later] < times_s[i] + ACTIVITY_STEP_S {
+                    later += 1;
+                }
+                if times_s[later] < times_s[i] + ACTIVITY_STEP_S {
+                    break;
+                }
+                changes.push(mad(frames[i].as_ref(), frames[later].as_ref()));
+            }
+            if changes.is_empty() {
+                return mad(frames[first].as_ref(), frames[last].as_ref());
+            }
+            changes.iter().sum::<f32>() / changes.len() as f32
+        })
+        .collect()
+}
+
 /// The frames that start a cut; flashes are skipped.
 fn cuts(f: &[&[u8]], d: &[f32], score: &[f32], n: usize, second: usize) -> Vec<usize> {
     let mut cuts = Vec::new();
@@ -347,6 +395,83 @@ mod tests {
     fn run(frames: Vec<Vec<u8>>) -> Shots {
         let times: Vec<f64> = (0..frames.len()).map(|i| i as f64 / FPS).collect();
         find_shots(&frames, &times, frames.len() as f64 / FPS)
+    }
+
+    #[test]
+    fn activity_is_low_for_a_held_picture_and_high_for_a_changing_one() {
+        // 2 s held, cut, then 2 s that changes picture every frame (seeds 10, 11, …).
+        let mut frames = hold(&picture(1), 60, 0);
+        frames.extend((0..60).map(|i| picture(10 + i)));
+        let times: Vec<f64> = (0..frames.len()).map(|i| i as f64 / FPS).collect();
+        let shots = Shots {
+            shots: vec![
+                Shot {
+                    start_s: 0.0,
+                    end_s: 2.0,
+                    enters_by: None,
+                },
+                Shot {
+                    start_s: 2.0,
+                    end_s: 4.0,
+                    enters_by: Some(TransitionKind::Cut),
+                },
+            ],
+            transitions: Vec::new(),
+        };
+        let activity = shot_activity(&frames, &times, &shots);
+        assert_eq!(activity.len(), 2);
+        assert!(activity[0] < 0.5, "{activity:?}");
+        assert!(activity[1] > 10.0, "{activity:?}");
+    }
+
+    #[test]
+    fn activity_does_not_depend_on_the_frame_rate() {
+        // A picture that brightens steadily: 1 step per frame at 30 fps, 2 per frame at 15 fps.
+        let ramp = |step: u8, n: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|i| vec![(i as u8).saturating_mul(step); PIXELS])
+                .collect()
+        };
+        let shot = |end_s| Shots {
+            shots: vec![Shot {
+                start_s: 0.0,
+                end_s,
+                enters_by: None,
+            }],
+            transitions: Vec::new(),
+        };
+        let fast = ramp(1, 60);
+        let fast_times: Vec<f64> = (0..60).map(|i| i as f64 / 30.0).collect();
+        let slow = ramp(2, 30);
+        let slow_times: Vec<f64> = (0..30).map(|i| i as f64 / 15.0).collect();
+        let a = shot_activity(&fast, &fast_times, &shot(2.0))[0];
+        let b = shot_activity(&slow, &slow_times, &shot(2.0))[0];
+        // Within 10 %: at 15 fps the picture half a second later is 0.53 s later.
+        assert!(a > 1.0 && (a - b).abs() < 0.1 * a, "{a} vs {b}");
+    }
+
+    #[test]
+    fn activity_of_a_shot_shorter_than_the_step_or_without_frames() {
+        let frames = vec![picture(1), picture(2), picture(3)];
+        let times = [0.0, 0.1, 0.2];
+        let shots = Shots {
+            shots: vec![
+                Shot {
+                    start_s: 0.0,
+                    end_s: 0.3,
+                    enters_by: None,
+                },
+                Shot {
+                    start_s: 5.0,
+                    end_s: 6.0,
+                    enters_by: Some(TransitionKind::Cut),
+                },
+            ],
+            transitions: Vec::new(),
+        };
+        let activity = shot_activity(&frames, &times, &shots);
+        assert_eq!(activity[0], mad(&frames[0], &frames[2]));
+        assert_eq!(activity[1], 0.0);
     }
 
     #[test]
