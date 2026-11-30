@@ -239,12 +239,14 @@ pub fn find_shots<F: AsRef<[u8]>>(frames: &[F], times_s: &[f64], end_s: f64) -> 
 
 /// Seconds between the two pictures [`shot_activity`] compares: long enough that slow but real
 /// change (a pan, people walking) shows, and the same whatever the frame rate.
+#[cfg(any(feature = "frames", test))]
 const ACTIVITY_STEP_S: f64 = 0.5;
 
 /// How busy each shot of `shots` is: the mean change (percent, as [`mad`]) between pictures
 /// [`ACTIVITY_STEP_S`] apart inside it. `frames` and `times_s` are those [`find_shots`] was
 /// given. A shot shorter than that step scores its change from first to last frame; one with a
 /// single frame scores 0.
+#[cfg(any(feature = "frames", test))]
 pub(crate) fn shot_activity<F: AsRef<[u8]>>(
     frames: &[F],
     times_s: &[f64],
