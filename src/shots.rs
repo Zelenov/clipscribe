@@ -257,15 +257,18 @@ pub(crate) fn shot_activity<F: AsRef<[u8]>>(
         .shots
         .iter()
         .map(|shot| {
-            let inside: Vec<usize> = (0..n)
-                .filter(|i| times_s[*i] >= shot.start_s && times_s[*i] < shot.end_s)
-                .collect();
-            let (Some(&first), Some(&last)) = (inside.first(), inside.last()) else {
+            // `times_s` is in order, so the shot's frames are one run of indices.
+            let times = &times_s[..n];
+            let from = times.partition_point(|t| *t < shot.start_s);
+            let to = times.partition_point(|t| *t < shot.end_s).max(from);
+            let inside = from..to;
+            if inside.is_empty() {
                 return 0.0;
-            };
+            }
+            let (first, last) = (from, to - 1);
             let mut changes = Vec::new();
             let mut later = first;
-            for &i in &inside {
+            for i in inside {
                 while later < last && times_s[later] < times_s[i] + ACTIVITY_STEP_S {
                     later += 1;
                 }

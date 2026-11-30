@@ -1427,9 +1427,9 @@ mod tests {
         .expect("frames")
         .expect("not cancelled");
         // Every shot has a frame; the budget of a 10 s clip (5) allows one more, for a busy shot.
-        assert!(sampled.frames.len() >= shots.shots.len());
-        assert!(
-            sampled.frames.len() <= crate::describe::frame_count(duration).max(shots.shots.len())
+        assert_eq!(
+            sampled.frames.len(),
+            crate::describe::frame_count(duration).max(shots.shots.len())
         );
         assert_eq!(sampled.fingerprints.len(), sampled.frames.len());
         let inside =
