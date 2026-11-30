@@ -1,4 +1,4 @@
-# NEXT
+# 0.21.1
 ## Changed
 - `FrameSampling::Shots` (`--frames shots`, experimental) spends the frames left after one per
   shot on the longest and busiest shots: a shot whose picture keeps changing gets more (up to one
