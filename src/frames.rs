@@ -68,12 +68,12 @@ pub(crate) fn sample_clip(
     if sampling != FrameSampling::Shots {
         return clip.sample_with_fingerprints(duration_s, sampling, cues, cancel, on_frame);
     }
-    let shots = match detect_shots(video, cancel) {
-        Ok(shots) => shots,
+    let (shots, activity) = match detect_shots_with_activity(video, cancel) {
+        Ok(found) => found,
         Err(Error::Cancelled) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let planned = shot_times_with_cues(&shots, duration_s, cues);
+    let planned = shot_times_with_cues(&shots, Some(&activity), duration_s, cues);
     if planned.is_empty() {
         return clip.sample_with_fingerprints(
             duration_s,
@@ -739,6 +739,15 @@ fn route_streams(pipeline: &gst::Pipeline, decode: &gst::Element, video_in: gst:
 /// frame is kept in memory (2.3 KB), so a clip over [`MAX_DURATION_S`] is refused with
 /// [`Error::TooLong`]. Frames are not rotated (cuts do not depend on it); times are the clip's.
 pub fn detect_shots(video: &Path, cancel: &AtomicBool) -> Result<Shots, Error> {
+    detect_shots_with_activity(video, cancel).map(|(shots, _)| shots)
+}
+
+/// [`detect_shots`] and how busy each shot is ([`crate::shots::shot_activity`], same order), from
+/// the same decode.
+pub(crate) fn detect_shots_with_activity(
+    video: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Shots, Vec<f32>), Error> {
     if let Some(duration_s) = clip_duration_s(video).filter(|d| *d > MAX_DURATION_S) {
         return Err(Error::TooLong(duration_s));
     }
@@ -825,7 +834,9 @@ pub fn detect_shots(video: &Path, cancel: &AtomicBool) -> Result<Shots, Error> {
     if frames.is_empty() {
         return Err(unreadable("no video stream".to_string()));
     }
-    Ok(find_shots(&frames, &times, last_end))
+    let shots = find_shots(&frames, &times, last_end);
+    let activity = crate::shots::shot_activity(&frames, &times, &shots);
+    Ok((shots, activity))
 }
 
 /// The picture of the video at `path` as the description file records it (see
@@ -1415,13 +1426,25 @@ mod tests {
         )
         .expect("frames")
         .expect("not cancelled");
-        assert_eq!(sampled.frames.len(), shots.shots.len());
+        // Every shot has a frame; the budget of a 10 s clip (5) allows one more, for a busy shot.
+        assert!(sampled.frames.len() >= shots.shots.len());
+        assert!(
+            sampled.frames.len() <= crate::describe::frame_count(duration).max(shots.shots.len())
+        );
         assert_eq!(sampled.fingerprints.len(), sampled.frames.len());
-        for (frame, shot) in sampled.frames.iter().zip(&shots.shots) {
+        let inside =
+            |t: f64, shot: &crate::shots::Shot| t >= shot.start_s - 0.05 && t <= shot.end_s + 0.05;
+        for frame in &sampled.frames {
             assert!(
-                frame.time_s >= shot.start_s - 0.05 && frame.time_s <= shot.end_s + 0.05,
-                "frame at {:.2} outside shot {:.2}–{:.2}",
-                frame.time_s,
+                shots.shots.iter().any(|shot| inside(frame.time_s, shot)),
+                "frame at {:.2} in no shot",
+                frame.time_s
+            );
+        }
+        for shot in &shots.shots {
+            assert!(
+                sampled.frames.iter().any(|f| inside(f.time_s, shot)),
+                "no frame in shot {:.2}–{:.2}",
                 shot.start_s,
                 shot.end_s
             );
@@ -1439,6 +1462,42 @@ mod tests {
         )
         .expect("no error")
         .is_none());
+    }
+
+    /// `tests/clips/stitched.mp4`: 12 s of the slowly turning Earth (the last 4 s held), then 8 s
+    /// of fractal zoom and 8 s of the game of life. With shots sampling, the two busy parts get
+    /// more of the budget than by length alone, and the Earth less; the frame count does not drop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shots_sampling_gives_busy_shots_more_frames() {
+        let path = repo().join("tests/clips/stitched.mp4");
+        let clip = Clip::open(&path, Duration::from_secs(20)).expect("opens");
+        let duration = clip.duration_s().expect("duration");
+        let cancel = AtomicBool::new(false);
+        let (shots, activity) = detect_shots_with_activity(&path, &cancel).expect("shots");
+        assert_eq!(activity.len(), shots.shots.len());
+        let by_length = crate::describe::shot_times(&shots, duration);
+        let by_activity: Vec<f64> = shot_times_with_cues(&shots, Some(&activity), duration, &[])
+            .iter()
+            .map(|(t, _)| *t)
+            .collect();
+        let earth = |times: &[f64]| times.iter().filter(|t| **t < 12.0).count();
+        assert!(by_activity.len() >= by_length.len());
+        assert!(earth(&by_activity) < earth(&by_length), "{by_activity:?}");
+        assert!(earth(&by_activity) >= 1);
+        // What describe sends is the same plan.
+        let sampled = sample_clip(
+            &path,
+            &clip,
+            duration,
+            FrameSampling::Shots,
+            &[],
+            &cancel,
+            |_, _| {},
+        )
+        .expect("frames")
+        .expect("not cancelled");
+        assert_eq!(sampled.frames.len(), by_activity.len());
     }
 
     /// `tests/clips/shots-edit.mp4`: 3 s of test pattern dissolving into a fractal from 2 to 3 s,

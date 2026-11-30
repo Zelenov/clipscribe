@@ -1693,9 +1693,17 @@ mod tests {
             let shots = texts(FrameSampling::Shots);
             assert!(shots[0].contains("an edit of 4 shots"), "{}", shots[0]);
             let labels: Vec<_> = shots[1..].iter().map(|t| t.as_str()).collect();
-            assert_eq!(labels.len(), 4);
-            for (i, label) in labels.iter().enumerate() {
-                assert!(label.contains(&format!("(shot {} of 4,", i + 1)), "{label}");
+            // Every shot has a frame; the busy test patterns take the fifth one of the budget.
+            assert_eq!(labels.len(), 5);
+            let shot_of = |label: &str| {
+                (1..=4)
+                    .find(|k| label.contains(&format!("(shot {k} of 4,")))
+                    .unwrap_or_else(|| panic!("{label}"))
+            };
+            let numbers: Vec<usize> = labels.iter().map(|l| shot_of(l)).collect();
+            assert!(numbers.windows(2).all(|w| w[0] <= w[1]), "{numbers:?}");
+            for k in 1..=4 {
+                assert!(numbers.contains(&k), "{numbers:?}");
             }
             for text in texts(FrameSampling::KeyFrames) {
                 assert!(

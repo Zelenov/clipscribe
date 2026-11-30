@@ -384,8 +384,11 @@ pub fn frame_budget(duration_s: f64, sampling: FrameSampling) -> usize {
 /// of the longest [`MAX_FRAMES`] when there are more; with room left in the budget
 /// (`max(frame_count, shots)`, at most [`MAX_FRAMES`]), more frames go into the longest shots, at
 /// most one per [`FRAME_INTERVAL_S`] of shot. Empty when there are no shots.
+///
+/// [`crate::describe`] also weighs how busy each shot is, giving busy shots more frames and still
+/// ones fewer; this function has no pictures to measure that on, so every shot counts as ordinary.
 pub fn shot_times(shots: &crate::shots::Shots, duration_s: f64) -> Vec<f64> {
-    shot_slots(shots, duration_s)
+    shot_slots(shots, None, duration_s)
         .iter()
         .map(|slot| slot.middle())
         .collect()
@@ -407,14 +410,52 @@ impl ShotSlot {
     }
 }
 
-/// The slots [`shot_times`] takes the middle of, in time order.
-pub(crate) fn shot_slots(shots: &crate::shots::Shots, duration_s: f64) -> Vec<ShotSlot> {
-    let mut spans: Vec<(f64, f64)> = shots
+/// A shot's change ([`crate::shots::shot_activity`], percent between pictures half a second
+/// apart) at which it counts as ordinary: [`shot_weight`] 1. On the test clips: a held or still
+/// picture scores under 0.5, the slowly turning Earth of `file_example_MP4_480_1_5MG.mp4` 0.6,
+/// a fractal zoom or moving test patterns 4 to 5.5, the game of life 10 and more. Provisional
+/// until tuned on real edits, like the shot thresholds.
+const ORDINARY_ACTIVITY: f32 = 2.0;
+/// The least and the most [`shot_weight`].
+const MIN_SHOT_WEIGHT: f64 = 0.5;
+const MAX_SHOT_WEIGHT: f64 = 2.0;
+
+/// How much a shot that changes by `activity` counts for frames beyond its first, relative to
+/// its length: proportional, [`ORDINARY_ACTIVITY`] counting 1, between [`MIN_SHOT_WEIGHT`] and
+/// [`MAX_SHOT_WEIGHT`]. Not a number counts 1.
+pub(crate) fn shot_weight(activity: f32) -> f64 {
+    if !activity.is_finite() {
+        return 1.0;
+    }
+    (f64::from(activity) / f64::from(ORDINARY_ACTIVITY)).clamp(MIN_SHOT_WEIGHT, MAX_SHOT_WEIGHT)
+}
+
+/// The slots [`shot_times`] takes the middle of, in time order. With `activity` (one value per
+/// shot of `shots`, see [`crate::shots::shot_activity`]), frames beyond each shot's first go
+/// first to the shots whose length times [`shot_weight`] per frame is greatest, so a busy shot is
+/// served before a still one of the same length; a busy shot may also take one frame every
+/// `FRAME_INTERVAL_S / weight`. A still shot keeps its one per [`FRAME_INTERVAL_S`] whenever the
+/// budget has room: the frame count is never lower than without `activity`, and the budget is
+/// the same.
+pub(crate) fn shot_slots(
+    shots: &crate::shots::Shots,
+    activity: Option<&[f32]>,
+    duration_s: f64,
+) -> Vec<ShotSlot> {
+    let weighted: Vec<(f64, f64, f64)> = shots
         .shots
         .iter()
-        .map(|s| (s.start_s, s.end_s.min(duration_s.max(s.end_s))))
-        .filter(|(a, b)| b > a)
+        .enumerate()
+        .map(|(i, s)| {
+            let weight = activity
+                .and_then(|a| a.get(i))
+                .map_or(1.0, |a| shot_weight(*a));
+            (s.start_s, s.end_s.min(duration_s.max(s.end_s)), weight)
+        })
+        .filter(|(a, b, _)| b > a)
         .collect();
+    let mut spans: Vec<(f64, f64)> = weighted.iter().map(|(a, b, _)| (*a, *b)).collect();
+    let mut weights: Vec<f64> = weighted.iter().map(|(_, _, w)| *w).collect();
     if spans.len() > MAX_FRAMES {
         let mut by_length: Vec<usize> = (0..spans.len()).collect();
         by_length.sort_by(|a, b| {
@@ -423,15 +464,20 @@ pub(crate) fn shot_slots(shots: &crate::shots::Shots, duration_s: f64) -> Vec<Sh
         });
         by_length.truncate(MAX_FRAMES);
         by_length.sort_unstable();
+        weights = by_length.iter().map(|i| weights[*i]).collect();
         spans = by_length.into_iter().map(|i| spans[i]).collect();
     }
     let budget = frame_count(duration_s).max(spans.len()).min(MAX_FRAMES);
     let mut counts = vec![1usize; spans.len()];
+    // A shot's length as it counts for the order of extra frames (times its weight) and for how
+    // many it can take (never fewer than by its length alone).
+    let counted = |i: usize| (spans[i].1 - spans[i].0) * weights[i];
+    let room = |i: usize| (spans[i].1 - spans[i].0) * weights[i].max(1.0);
     for _ in spans.len()..budget {
         let best = (0..spans.len())
-            .filter(|i| (spans[*i].1 - spans[*i].0) / (counts[*i] + 1) as f64 >= FRAME_INTERVAL_S)
+            .filter(|i| room(*i) / (counts[*i] + 1) as f64 >= FRAME_INTERVAL_S)
             .max_by(|a, b| {
-                let rate = |i: usize| (spans[i].1 - spans[i].0) / counts[i] as f64;
+                let rate = |i: usize| counted(i) / counts[i] as f64;
                 rate(*a).total_cmp(&rate(*b)).then(b.cmp(a))
             });
         match best {
@@ -596,10 +642,11 @@ pub(crate) fn cue_candidates(
 #[cfg(feature = "frames")]
 pub(crate) fn shot_times_with_cues(
     shots: &crate::shots::Shots,
+    activity: Option<&[f32]>,
     duration_s: f64,
     cues: &[Cue],
 ) -> Vec<(f64, Option<CueMoment>)> {
-    let slots = shot_slots(shots, duration_s);
+    let slots = shot_slots(shots, activity, duration_s);
     // No cap: these candidates cost no seek, they only move frames already planned.
     let candidates = cue_candidates(cues, duration_s, None);
     slots
@@ -2541,6 +2588,57 @@ mod tests {
     }
 
     #[test]
+    fn shot_slots_give_the_extra_frames_to_the_busy_shot() {
+        // 20 s: budget 10. Two 10 s shots get 5 each by length alone.
+        let shots = shots_of(&[(0.0, 10.0), (10.0, 20.0)]);
+        let count = |slots: &[ShotSlot]| {
+            let first = slots.iter().filter(|s| s.shot_start_s == 0.0).count();
+            (first, slots.len() - first)
+        };
+        assert_eq!(count(&shot_slots(&shots, None, 20.0)), (5, 5));
+        // A still first shot and a busy second one: the busy one takes most of them.
+        let slots = shot_slots(&shots, Some(&[0.1, 8.0]), 20.0);
+        let (still, busy) = count(&slots);
+        assert_eq!(still + busy, 10);
+        assert!(busy >= 7 && still >= 1, "{still} still, {busy} busy");
+        // Never closer than FRAME_INTERVAL_S / MAX_SHOT_WEIGHT inside the busy shot.
+        let busy_widths: Vec<f64> = slots
+            .iter()
+            .filter(|s| s.shot_start_s == 10.0)
+            .map(|s| s.to_s - s.from_s)
+            .collect();
+        assert!(busy_widths
+            .iter()
+            .all(|w| *w >= FRAME_INTERVAL_S / MAX_SHOT_WEIGHT - 1e-9));
+        // Ordinary activity changes nothing.
+        let ordinary = [ORDINARY_ACTIVITY, ORDINARY_ACTIVITY];
+        assert_eq!(
+            shot_slots(&shots, Some(&ordinary), 20.0),
+            shot_slots(&shots, None, 20.0)
+        );
+    }
+
+    #[test]
+    fn shot_slots_never_take_fewer_frames_for_a_still_clip() {
+        // One still 30 s shot: nothing busier wants its frames, so it keeps all 15.
+        let shots = shots_of(&[(0.0, 30.0)]);
+        assert_eq!(
+            shot_slots(&shots, Some(&[0.0]), 30.0),
+            shot_slots(&shots, None, 30.0)
+        );
+        // Two still shots: the same as by length.
+        let two = shots_of(&[(0.0, 12.0), (12.0, 20.0)]);
+        assert_eq!(
+            shot_slots(&two, Some(&[0.1, 0.2]), 20.0).len(),
+            shot_slots(&two, None, 20.0).len()
+        );
+        // Not a number counts as ordinary.
+        assert_eq!(shot_weight(f32::NAN), 1.0);
+        assert_eq!(shot_weight(0.0), MIN_SHOT_WEIGHT);
+        assert_eq!(shot_weight(100.0), MAX_SHOT_WEIGHT);
+    }
+
+    #[test]
     fn shot_times_keep_the_longest_shots_over_the_cap() {
         let spans: Vec<(f64, f64)> = (0..70)
             .map(|i| (i as f64, i as f64 + if i < 10 { 0.6 } else { 1.0 }))
@@ -2925,7 +3023,7 @@ mod tests {
         // A pause around 1.0 s in the first shot; a line starting right at the cut (4.05 s,
         // too close to the shot's edge) and a long line's middle at 6.4 s in the second.
         let cues = [cue(0.0, 0.6), cue(1.4, 2.0), cue(4.05, 8.75)];
-        let planned = shot_times_with_cues(&shots, 8.0, &cues);
+        let planned = shot_times_with_cues(&shots, None, 8.0, &cues);
         // Two frames per shot (the 8 s budget is four); the pause from 2.0 to 4.05 s has its
         // middle in the first shot's second half.
         assert_eq!(planned.len(), shot_times(&shots, 8.0).len(), "same budget");
@@ -2940,7 +3038,7 @@ mod tests {
         assert_eq!(planned[3].1, Some(CueMoment::LongCue));
         assert!((planned[3].0 - 6.4).abs() < 1e-9);
         // Without cues: the middles, as before.
-        let plain: Vec<f64> = shot_times_with_cues(&shots, 8.0, &[])
+        let plain: Vec<f64> = shot_times_with_cues(&shots, None, 8.0, &[])
             .into_iter()
             .map(|(t, m)| {
                 assert_eq!(m, None);

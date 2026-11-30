@@ -187,7 +187,16 @@ then:
 1. every shot of at least 0.5 s gets one frame, from its middle. Never from a transition: a
    shot's range excludes the dissolve and fade ranges;
 2. the rest of the budget goes to the longest shots and the shots with the most change inside
-   them (the sum of `d`), with extra frames spread within those shots;
+   them, with extra frames spread within those shots. Built (#40, step 4): a shot's activity is
+   the mean change between its pictures half a second apart (`shots::shot_activity`, from the
+   same 64×36 decode; half a second rather than `d`, so it does not depend on the frame rate and
+   slow change shows). Its weight is activity / 2.0, clamped to 0.5–2; extra frames go to the
+   largest length × weight per frame, and a busy shot may take one every 2 s / weight. A still
+   shot keeps one per 2 s whenever nothing busier wants the frame, so no clip gets fewer frames
+   than by length alone. On the test clips: held pictures score under 0.5, the turning Earth 0.6,
+   a fractal zoom or test patterns 4–5.5, the game of life 10–23. `stitched.mp4` (12 s of Earth,
+   8 s fractal, 8 s life): by length 5, 4 and 5 frames; by activity 2, 5 and 7. The 2.0 is
+   provisional until tuned on real edits;
 3. shots that look the same as an earlier shot share a frame. Use the 8×8 fingerprint distance
    that grouping already uses (`group_clips`), so three takes of the same Earth cost one frame;
 4. with more shots than budget, raise the budget to one frame per shot, up to `MAX_FRAMES`. Today
