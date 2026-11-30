@@ -1,9 +1,10 @@
 # NEXT
 ## Changed
-- `FrameSampling::Shots` (`--frames shots`) spends the frames left after one per shot on the
-  busiest shots first: a shot whose picture keeps changing gets more (up to one a second), a
-  still one fewer, so a held picture no longer takes frames a fast part needs. No clip gets
-  fewer frames than before; the budget and the estimate are unchanged (#40). No API change.
+- `FrameSampling::Shots` (`--frames shots`, experimental) spends the frames left after one per
+  shot on the longest and busiest shots: a shot whose picture keeps changing gets more (up to one
+  a second), a still one fewer, so a held picture no longer takes frames a fast part needs. No
+  clip gets fewer frames than before; an edit may get one or two more, used on its busy shots,
+  up to the same budget. The estimate is unchanged (#40). No API change.
 
 # 0.21.0
 ## Added

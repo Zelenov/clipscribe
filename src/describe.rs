@@ -167,9 +167,8 @@ pub enum FrameSampling {
     /// [`crate::shots`]), never from a cut, dissolve or fade; the budget is at least one frame per
     /// shot (up to [`MAX_FRAMES`]) and what is left over goes to the longest and busiest shots
     /// (a busy shot up to one frame a second; a still one keeps one per 2 s when nothing busier
-    /// needs the frame). Costs one
-    /// extra pass over the clip ([`crate::detect_shots`], `frames` feature) and falls back to
-    /// `KeyFrames` when no shots are found. A cost estimate must assume [`MAX_FRAMES`] frames
+    /// needs the frame). Costs one extra pass over the clip ([`crate::detect_shots`], `frames`
+    /// feature) and falls back to `KeyFrames` when no shots are found. A cost estimate must assume [`MAX_FRAMES`] frames
     /// ([`frame_budget`]), since the number of shots is known only after reading the clip.
     Shots,
 }
@@ -444,6 +443,7 @@ pub(crate) fn shot_slots(
     activity: Option<&[f32]>,
     duration_s: f64,
 ) -> Vec<ShotSlot> {
+    debug_assert!(activity.is_none_or(|a| a.len() == shots.shots.len()));
     let weighted: Vec<(f64, f64, f64)> = shots
         .shots
         .iter()
