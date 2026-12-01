@@ -2,9 +2,9 @@
 ## Changed
 - `FrameSampling::Shots` (`--frames shots`, experimental): a shot that looks the same as an
   earlier one (two cameras cut back and forth, a shot the edit returns to) shares that shot's
-  frame when the budget is short. It gets a frame of its own only when every other shot already
-  has all the frames its length allows, and over 60 shots it is dropped first. The request tells
-  the model which shots look the same as which. Frame count, budget and estimate are unchanged
+  frame when the budget is short: it keeps its own frame only when the budget has room after the
+  other shots, and over 60 shots it is dropped first. The request tells the model which shots
+  are framed like which. Frame count, budget and estimate are unchanged
   (#40). No API change.
 
 # 0.21.1

@@ -207,8 +207,9 @@ then:
    (and weight) allows, longest first, and over `MAX_FRAMES` shots it is dropped before any
    other. The budget, and so the frame count and the estimate, does not change; with room left
    the look-alike shots get their frames as before. The request names the look-alike shots
-   without a frame ("Shots 3, 5 and 7 have no frame of their own: they look the same as
-   shot 1."). On `tests/clips/look-alike-edit.mp4` (two cameras cut every 1.5 s for 12 s, then
+   without a frame ("Shots 3, 5 and 7 have no frame of their own: they are framed like shot 1,
+   but what happens in them is not shown.": the match is coarse, so it is not stated as the same
+   content). On `tests/clips/look-alike-edit.mp4` (two cameras cut every 1.5 s for 12 s, then
    12 s of the game of life, 12 frames): before, the eight camera shots took 8 frames and the
    game of life 4; now the cameras take 2 and the game of life 10;
 4. with more shots than budget, raise the budget to one frame per shot, up to `MAX_FRAMES`. Today

@@ -56,7 +56,8 @@ pub(crate) struct Sampled {
 
 /// The frames of the clip at `video` (open as `clip`, `duration_s` long) for `sampling`. With
 /// [`FrameSampling::Shots`] this reads the clip once to find its shots ([`detect_shots`]) and
-/// takes a frame from the middle of each ([`shot_times`](crate::shot_times)); with no shots
+/// takes a frame from the middle of each ([`shot_times`](crate::shot_times)), more from busy
+/// ones, look-alike shots sharing one when frames are short; with no shots
 /// found it falls back to key frames. `cues` (the clip's subtitles, empty when it has none)
 /// move key frames and shot frames to pauses and line changes, never adding a frame.
 pub(crate) fn sample_clip(
