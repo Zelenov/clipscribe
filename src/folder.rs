@@ -595,6 +595,7 @@ mod run {
                 frames,
                 fingerprints,
                 shots,
+                looks_like,
                 probes,
                 ..
             },
@@ -631,7 +632,7 @@ mod run {
             ),
         };
         if let Some(shots) = &shots {
-            crate::describe::label_shots(&mut request, &frames, shots);
+            crate::describe::label_shots(&mut request, &frames, shots, &looks_like);
         }
         add_instructions(
             &mut request,

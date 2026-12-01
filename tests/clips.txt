@@ -13,6 +13,11 @@ tests/clips/shots-edit.mp4
 # of its life source. Made with
 # ffmpeg -i tests/clips/file_example_MP4_480_1_5MG.mp4 -f lavfi -i "mandelbrot=size=480x270:rate=30" -f lavfi -i "life=s=120x68:r=10:mold=10:ratio=0.3:life_color=#40ff60:death_color=#202060,scale=480:270:flags=neighbor,fps=30" -filter_complex "[0:v]trim=0:8,setpts=PTS-STARTPTS,fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=4[a];[1:v]trim=0:8,setpts=PTS-STARTPTS,format=yuv420p,setsar=1[b];[2:v]trim=0:8,setpts=PTS-STARTPTS,format=yuv420p,setsar=1[c];[a][b][c]concat=n=3:v=1:a=0[v]" -map "[v]" -c:v libx264 -preset slow -crf 32 -pix_fmt yuv420p -movflags +faststart -an tests/clips/stitched.mp4
 tests/clips/stitched.mp4
+# look-alike-edit.mp4: 24 s, two "cameras" cut back and forth every 1.5 s for 12 s (the MP4 above
+# and ffmpeg's testsrc2, each running on), then 12 s of the life source, for look-alike shots
+# (#40). Made with
+# ffmpeg -i tests/clips/file_example_MP4_480_1_5MG.mp4 -f lavfi -i "testsrc2=size=480x270:rate=30" -f lavfi -i "life=s=120x68:r=10:mold=10:ratio=0.3:life_color=#40ff60:death_color=#202060,scale=480:270:flags=neighbor,fps=30" -filter_complex "[0:v]fps=30,scale=480:270,setsar=1,format=yuv420p,split=4[a0][a1][a2][a3];[1:v]format=yuv420p,setsar=1,split=4[b0][b1][b2][b3];[2:v]trim=3:15,setpts=PTS-STARTPTS,format=yuv420p,setsar=1[C];[a0]trim=0.0:1.5,setpts=PTS-STARTPTS[A0];[b0]trim=0.0:1.5,setpts=PTS-STARTPTS[B0];[a1]trim=1.5:3.0,setpts=PTS-STARTPTS[A1];[b1]trim=1.5:3.0,setpts=PTS-STARTPTS[B1];[a2]trim=3.0:4.5,setpts=PTS-STARTPTS[A2];[b2]trim=3.0:4.5,setpts=PTS-STARTPTS[B2];[a3]trim=4.5:6.0,setpts=PTS-STARTPTS[A3];[b3]trim=4.5:6.0,setpts=PTS-STARTPTS[B3];[A0][B0][A1][B1][A2][B2][A3][B3][C]concat=n=9:v=1:a=0[v]" -map "[v]" -c:v libx264 -preset slow -crf 32 -pix_fmt yuv420p -movflags +faststart -an tests/clips/look-alike-edit.mp4
+tests/clips/look-alike-edit.mp4
 # black.mp4: 4 s of one flat black colour, for the blank-clip tests (not in the list above: it
 # has no picture to decode into frames worth checking). Made with
 # ffmpeg -f lavfi -i color=c=black:s=160x90:d=4:r=10 -c:v libx264 -pix_fmt yuv420p -an tests/clips/black.mp4
