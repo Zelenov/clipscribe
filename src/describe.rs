@@ -163,13 +163,14 @@ pub enum FrameSampling {
     /// One frame every 2 s, at most [`MAX_FRAMES`] spread evenly over a longer clip — today's
     /// behaviour before key frames, kept for anyone who wants the old, predictable spacing.
     Interval,
-    /// One frame from the middle of every shot of an edited video (see
-    /// [`crate::shots`]), never from a cut, dissolve or fade; the budget is at least one frame per
-    /// shot (up to [`MAX_FRAMES`]) and what is left over goes to the longest and busiest shots
-    /// (a busy shot up to one frame a second; a still one keeps one per 2 s when nothing busier
-    /// needs the frame). A shot that looks the same as an earlier one shares that shot's frame
-    /// when the budget is short (see [`crate::shots`]). Costs one extra pass over the clip ([`crate::detect_shots`], `frames`
-    /// feature) and falls back to `KeyFrames` when no shots are found. A cost estimate must assume [`MAX_FRAMES`] frames
+    /// One frame from the middle of every shot of an edited video (see [`crate::shots`]), never
+    /// from a cut, dissolve or fade; the budget is at least one frame per shot (up to
+    /// [`MAX_FRAMES`]) and what is left over goes to the longest and busiest shots (a busy shot
+    /// up to one frame a second; a still one keeps one per 2 s when nothing busier needs the
+    /// frame). A shot that looks the same as an earlier one gets a frame of its own only from
+    /// what the other shots leave of the budget; otherwise it shares that shot's frame. Costs
+    /// one extra pass over the clip ([`crate::detect_shots`], `frames` feature) and falls back
+    /// to `KeyFrames` when no shots are found. A cost estimate must assume [`MAX_FRAMES`] frames
     /// ([`frame_budget`]), since the number of shots is known only after reading the clip.
     Shots,
 }

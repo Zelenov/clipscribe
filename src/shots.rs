@@ -293,7 +293,8 @@ pub(crate) type LooksLike = Vec<Option<usize>>;
 #[cfg(any(feature = "frames", test))]
 const LOOK_AT: [f64; 3] = [0.25, 0.5, 0.75];
 
-/// An 8×8 grid of average grey of a [`FRAME_WIDTH`]×[`FRAME_HEIGHT`] frame, laid out as
+/// An 8×8 grid of average grey of a [`FRAME_WIDTH`]×[`FRAME_HEIGHT`] frame (the grey-frame twin
+/// of `frames::fingerprint`, which averages an RGB picture the same way), laid out as
 /// [`crate::FrameFingerprint::fingerprint`].
 #[cfg(any(feature = "frames", test))]
 fn grid(frame: &[u8]) -> Vec<u8> {
