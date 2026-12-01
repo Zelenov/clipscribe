@@ -1,4 +1,4 @@
-# NEXT
+# 0.21.2
 ## Changed
 - `FrameSampling::Shots` (`--frames shots`, experimental): a shot that looks the same as an
   earlier one (two cameras cut back and forth, a shot the edit returns to) shares that shot's
