@@ -197,8 +197,21 @@ then:
    a fractal zoom or test patterns 4–5.5, the game of life 10–23. `stitched.mp4` (12 s of Earth,
    8 s fractal, 8 s life): by length 5, 4 and 5 frames; by activity 2, 5 and 7. The 2.0 is
    provisional until tuned on real edits;
-3. shots that look the same as an earlier shot share a frame. Use the 8×8 fingerprint distance
-   that grouping already uses (`group_clips`), so three takes of the same Earth cost one frame;
+3. shots that look the same as an earlier shot share a frame. Built (#40, step 4): a shot's
+   pictures at a quarter, half and three quarters of it, as 8×8 grids, are compared the way
+   grouping compares stretches (`groups::same_picture`: `1 − r` of the average normalised grid
+   under `SAME_SHOT` 0.2, not turned, and the level of light within `CUT_LEVEL` 0.05); a blank
+   shot looks like nothing, so two title cards on black stay apart. A look-alike shot points at
+   the first shot of its group (`shots::looks_like`). It shares that shot's frame only when the
+   budget is short: it gets its own frame after every other shot has all the frames its length
+   (and weight) allows, longest first, and over `MAX_FRAMES` shots it is dropped before any
+   other. The budget, and so the frame count and the estimate, does not change; with room left
+   the look-alike shots get their frames as before. The request names the look-alike shots
+   without a frame ("Shots 3, 5 and 7 have no frame of their own: they are framed like shot 1,
+   but what happens in them is not shown.": the match is coarse, so it is not stated as the same
+   content). On `tests/clips/look-alike-edit.mp4` (two cameras cut every 1.5 s for 12 s, then
+   12 s of the game of life, 12 frames): before, the eight camera shots took 8 frames and the
+   game of life 4; now the cameras take 2 and the game of life 10;
 4. with more shots than budget, raise the budget to one frame per shot, up to `MAX_FRAMES`. Today
    the budget follows duration only: 9 frames for the owner's 16 s edit, which has 10 shots. One
    more frame costs a fraction of a cent, while a missing shot is a part of the edit the model

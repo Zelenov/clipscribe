@@ -21,7 +21,9 @@ markers, and the pauses an editor can cut come out, even for clips with no speec
   evenly on a longer clip. `FrameSampling::Shots` (experimental, for edited videos) reads the clip
   once to find its shots (see *Shots of an edit*) and takes one frame from the middle of every
   shot, never from a cut or a dissolve, and spends what is left of the budget on the longest and
-  busiest shots: a shot whose picture keeps changing gets more frames, a still one fewer.
+  busiest shots: a shot whose picture keeps changing gets more frames, a still one fewer, and a
+  shot that looks the same as an earlier one gets a frame of its own only from what the other
+  shots leave of the budget (otherwise it shares that shot's frame).
   Its cost is known only after that pass, so `estimate_usage_sampled(model, duration_s,
   subtitle_bytes, sampling)` prices it at the most, 60 frames.
   Each frame is sent with the shot it is from (`shot 3 of 10, 3.6–9.7 s`), so the model can put

@@ -163,12 +163,14 @@ pub enum FrameSampling {
     /// One frame every 2 s, at most [`MAX_FRAMES`] spread evenly over a longer clip — today's
     /// behaviour before key frames, kept for anyone who wants the old, predictable spacing.
     Interval,
-    /// One frame from the middle of every shot of an edited video (see
-    /// [`crate::shots`]), never from a cut, dissolve or fade; the budget is at least one frame per
-    /// shot (up to [`MAX_FRAMES`]) and what is left over goes to the longest and busiest shots
-    /// (a busy shot up to one frame a second; a still one keeps one per 2 s when nothing busier
-    /// needs the frame). Costs one extra pass over the clip ([`crate::detect_shots`], `frames`
-    /// feature) and falls back to `KeyFrames` when no shots are found. A cost estimate must assume [`MAX_FRAMES`] frames
+    /// One frame from the middle of every shot of an edited video (see [`crate::shots`]), never
+    /// from a cut, dissolve or fade; the budget is at least one frame per shot (up to
+    /// [`MAX_FRAMES`]) and what is left over goes to the longest and busiest shots (a busy shot
+    /// up to one frame a second; a still one keeps one per 2 s when nothing busier needs the
+    /// frame). A shot that looks the same as an earlier one gets a frame of its own only from
+    /// what the other shots leave of the budget; otherwise it shares that shot's frame. Costs
+    /// one extra pass over the clip ([`crate::detect_shots`], `frames` feature) and falls back
+    /// to `KeyFrames` when no shots are found. A cost estimate must assume [`MAX_FRAMES`] frames
     /// ([`frame_budget`]), since the number of shots is known only after reading the clip.
     Shots,
 }
@@ -387,9 +389,11 @@ pub fn frame_budget(duration_s: f64, sampling: FrameSampling) -> usize {
 /// most one per [`FRAME_INTERVAL_S`] of shot. Empty when there are no shots.
 ///
 /// [`crate::describe`] also weighs how busy each shot is, giving busy shots more frames and still
-/// ones fewer; this function has no pictures to measure that on, so every shot counts as ordinary.
+/// ones fewer, and lets a shot that looks like an earlier one share that shot's frame when the
+/// budget is short ([`crate::shots`]); this function has no pictures to measure either on, so
+/// every shot counts as ordinary and as unlike the others.
 pub fn shot_times(shots: &crate::shots::Shots, duration_s: f64) -> Vec<f64> {
-    shot_slots(shots, None, duration_s)
+    shot_slots(shots, None, &[], duration_s)
         .iter()
         .map(|slot| slot.middle())
         .collect()
@@ -438,13 +442,21 @@ pub(crate) fn shot_weight(activity: f32) -> f64 {
 /// `FRAME_INTERVAL_S / weight`. A still shot keeps its one per [`FRAME_INTERVAL_S`] whenever the
 /// budget has room: the frame count is never lower than without `activity`, and the budget is
 /// the same.
+///
+/// `looks_like` (one entry per shot, see [`crate::shots::looks_like`]; empty for none) marks the
+/// shots that look the same as an earlier one. Such a shot shares that shot's frame: it gets one
+/// of its own only when the budget still has room after every other shot has all the frames its
+/// length allows, and over [`MAX_FRAMES`] shots it is dropped before any other. Without
+/// look-alike shots the slots are the same as before; the budget never changes.
 pub(crate) fn shot_slots(
     shots: &crate::shots::Shots,
     activity: Option<&[f32]>,
+    looks_like: &[Option<usize>],
     duration_s: f64,
 ) -> Vec<ShotSlot> {
     debug_assert!(activity.is_none_or(|a| a.len() == shots.shots.len()));
-    let weighted: Vec<(f64, f64, f64)> = shots
+    debug_assert!(looks_like.is_empty() || looks_like.len() == shots.shots.len());
+    let weighted: Vec<(f64, f64, f64, bool)> = shots
         .shots
         .iter()
         .enumerate()
@@ -452,41 +464,73 @@ pub(crate) fn shot_slots(
             let weight = activity
                 .and_then(|a| a.get(i))
                 .map_or(1.0, |a| shot_weight(*a));
-            (s.start_s, s.end_s.min(duration_s.max(s.end_s)), weight)
+            let alike = looks_like.get(i).is_some_and(Option::is_some);
+            (
+                s.start_s,
+                s.end_s.min(duration_s.max(s.end_s)),
+                weight,
+                alike,
+            )
         })
-        .filter(|(a, b, _)| b > a)
+        .filter(|(a, b, _, _)| b > a)
         .collect();
-    let mut spans: Vec<(f64, f64)> = weighted.iter().map(|(a, b, _)| (*a, *b)).collect();
-    let mut weights: Vec<f64> = weighted.iter().map(|(_, _, w)| *w).collect();
+    let mut spans: Vec<(f64, f64)> = weighted.iter().map(|(a, b, _, _)| (*a, *b)).collect();
+    let mut weights: Vec<f64> = weighted.iter().map(|(_, _, w, _)| *w).collect();
+    let mut alike: Vec<bool> = weighted.iter().map(|(_, _, _, l)| *l).collect();
     if spans.len() > MAX_FRAMES {
         let mut by_length: Vec<usize> = (0..spans.len()).collect();
         by_length.sort_by(|a, b| {
             let (la, lb) = (spans[*a].1 - spans[*a].0, spans[*b].1 - spans[*b].0);
-            lb.total_cmp(&la).then(a.cmp(b))
+            alike[*a]
+                .cmp(&alike[*b])
+                .then(lb.total_cmp(&la))
+                .then(a.cmp(b))
         });
         by_length.truncate(MAX_FRAMES);
         by_length.sort_unstable();
         weights = by_length.iter().map(|i| weights[*i]).collect();
+        alike = by_length.iter().map(|i| alike[*i]).collect();
         spans = by_length.into_iter().map(|i| spans[i]).collect();
     }
     let budget = frame_count(duration_s).max(spans.len()).min(MAX_FRAMES);
-    let mut counts = vec![1usize; spans.len()];
+    let mut counts: Vec<usize> = alike.iter().map(|l| usize::from(!l)).collect();
+    let mut left = budget - counts.iter().sum::<usize>();
     // A shot's length as it counts for the order of extra frames (times its weight) and for how
     // many it can take (never fewer than by its length alone).
     let counted = |i: usize| (spans[i].1 - spans[i].0) * weights[i];
     let room = |i: usize| (spans[i].1 - spans[i].0) * weights[i].max(1.0);
-    for _ in spans.len()..budget {
-        let best = (0..spans.len())
-            .filter(|i| room(*i) / (counts[*i] + 1) as f64 >= FRAME_INTERVAL_S)
-            .max_by(|a, b| {
-                let rate = |i: usize| counted(i) / counts[i] as f64;
-                rate(*a).total_cmp(&rate(*b)).then(b.cmp(a))
-            });
-        match best {
-            Some(i) => counts[i] += 1,
-            None => break,
+    // Extra frames, to the shots `allowed` picks, while the budget lasts.
+    let extras = |counts: &mut Vec<usize>, left: &mut usize, allowed: &dyn Fn(usize) -> bool| {
+        while *left > 0 {
+            let best = (0..spans.len())
+                // Never a shot without a frame yet: `rate` would divide by zero.
+                .filter(|i| allowed(*i) && counts[*i] > 0)
+                .filter(|i| room(*i) / (counts[*i] + 1) as f64 >= FRAME_INTERVAL_S)
+                .max_by(|a, b| {
+                    let rate = |i: usize| counted(i) / counts[i] as f64;
+                    rate(*a).total_cmp(&rate(*b)).then(b.cmp(a))
+                });
+            match best {
+                Some(i) => {
+                    counts[i] += 1;
+                    *left -= 1;
+                }
+                None => break,
+            }
         }
+    };
+    extras(&mut counts, &mut left, &|i| !alike[i]);
+    // Look-alike shots get a frame of their own only with the budget left now, longest first.
+    let mut waiting: Vec<usize> = (0..spans.len()).filter(|i| alike[*i]).collect();
+    waiting.sort_by(|a, b| {
+        let (la, lb) = (spans[*a].1 - spans[*a].0, spans[*b].1 - spans[*b].0);
+        lb.total_cmp(&la).then(a.cmp(b))
+    });
+    for i in waiting.into_iter().take(left) {
+        counts[i] = 1;
+        left -= 1;
     }
+    extras(&mut counts, &mut left, &|_| true);
     spans
         .iter()
         .zip(&counts)
@@ -637,7 +681,8 @@ pub(crate) fn cue_candidates(
     kept
 }
 
-/// [`shot_times`] with subtitles: each frame moves within its share of the shot to the best
+/// The frames [`shot_slots`] plans (with `activity` and `looks_like`), moved to subtitles: each
+/// frame moves within its share of the shot to the best
 /// subtitle candidate there (a pause first, then a line's start, then a long line's middle;
 /// of equals the one nearest the share's middle), never closer than 0.15 s to the shot's edge,
 /// so never into a transition. A share without one keeps its middle. Same number of frames.
@@ -645,10 +690,11 @@ pub(crate) fn cue_candidates(
 pub(crate) fn shot_times_with_cues(
     shots: &crate::shots::Shots,
     activity: Option<&[f32]>,
+    looks_like: &[Option<usize>],
     duration_s: f64,
     cues: &[Cue],
 ) -> Vec<(f64, Option<CueMoment>)> {
-    let slots = shot_slots(shots, activity, duration_s);
+    let slots = shot_slots(shots, activity, looks_like, duration_s);
     // No cap: these candidates cost no seek, they only move frames already planned.
     let candidates = cue_candidates(cues, duration_s, None);
     slots
@@ -1029,12 +1075,24 @@ pub fn add_instructions(request: &mut AiRequest, notes: Option<&str>, with_tags:
 /// frames the request was built from, in order. A clip of one shot (raw footage, no cuts) is left
 /// as it is: there is nothing to say about its only shot. The request's first content item must
 /// be its instructions text, as in [`add_instructions`].
+///
+/// `looks_like` (one entry per shot, see [`crate::shots::looks_like`]; empty for none): a shot
+/// without a frame that looks the same as a shot with one is named in that paragraph
+/// (`Shots 5 and 7 have no frame of their own: they are framed like shot 3, but what happens
+/// in them is not shown.`): the match is a coarse picture comparison, so the model is not told
+/// they show the same thing.
 #[cfg(feature = "frames")]
-pub(crate) fn label_shots(request: &mut AiRequest, frames: &[Frame], shots: &crate::shots::Shots) {
+pub(crate) fn label_shots(
+    request: &mut AiRequest,
+    frames: &[Frame],
+    shots: &crate::shots::Shots,
+    looks_like: &[Option<usize>],
+) {
     let count = shots.shots.len();
     if count < 2 {
         return;
     }
+    let mut has_frame = vec![false; count];
     let mut times = request.content.iter_mut().filter_map(|item| match item {
         AiContent::Text(text) if text.starts_with("t=") => Some(text),
         _ => None,
@@ -1052,6 +1110,7 @@ pub(crate) fn label_shots(request: &mut AiRequest, frames: &[Frame], shots: &cra
                 gap(*a).total_cmp(&gap(*b))
             })
             .unwrap_or(0);
+        has_frame[nearest] = true;
         let shot = &shots.shots[nearest];
         text.push_str(&format!(
             " (shot {} of {count}, {:.1}–{:.1} s)",
@@ -1070,6 +1129,29 @@ pub(crate) fn label_shots(request: &mut AiRequest, frames: &[Frame], shots: &cra
          cut, use that shot's own start or end instead of a rounded time. A shot without a frame \
          is not shown to you."
     ));
+    for (leader, _) in has_frame.iter().enumerate().filter(|(_, f)| **f) {
+        let alike: Vec<String> = (0..count)
+            .filter(|i| !has_frame[*i] && looks_like.get(*i) == Some(&Some(leader)))
+            .map(|i| (i + 1).to_string())
+            .collect();
+        let Some((last, rest)) = alike.split_last() else {
+            continue;
+        };
+        instructions.push_str(&if rest.is_empty() {
+            format!(
+                " Shot {last} has no frame of its own: it is framed like shot {}, but what \
+                 happens in it is not shown.",
+                leader + 1
+            )
+        } else {
+            format!(
+                " Shots {} and {last} have no frame of their own: they are framed like shot {}, \
+                 but what happens in them is not shown.",
+                rest.join(", "),
+                leader + 1
+            )
+        });
+    }
 }
 
 /// The request to `model` describing a clip `duration_s` long from its frames and subtitles.
@@ -2597,9 +2679,9 @@ mod tests {
             let first = slots.iter().filter(|s| s.shot_start_s == 0.0).count();
             (first, slots.len() - first)
         };
-        assert_eq!(count(&shot_slots(&shots, None, 20.0)), (5, 5));
+        assert_eq!(count(&shot_slots(&shots, None, &[], 20.0)), (5, 5));
         // A still first shot and a busy second one: the busy one takes most of them.
-        let slots = shot_slots(&shots, Some(&[0.1, 8.0]), 20.0);
+        let slots = shot_slots(&shots, Some(&[0.1, 8.0]), &[], 20.0);
         let (still, busy) = count(&slots);
         assert_eq!(still + busy, 10);
         assert!(busy >= 7 && still >= 1, "{still} still, {busy} busy");
@@ -2615,8 +2697,8 @@ mod tests {
         // Ordinary activity changes nothing.
         let ordinary = [ORDINARY_ACTIVITY, ORDINARY_ACTIVITY];
         assert_eq!(
-            shot_slots(&shots, Some(&ordinary), 20.0),
-            shot_slots(&shots, None, 20.0)
+            shot_slots(&shots, Some(&ordinary), &[], 20.0),
+            shot_slots(&shots, None, &[], 20.0)
         );
     }
 
@@ -2625,19 +2707,82 @@ mod tests {
         // One still 30 s shot: nothing busier wants its frames, so it keeps all 15.
         let shots = shots_of(&[(0.0, 30.0)]);
         assert_eq!(
-            shot_slots(&shots, Some(&[0.0]), 30.0),
-            shot_slots(&shots, None, 30.0)
+            shot_slots(&shots, Some(&[0.0]), &[], 30.0),
+            shot_slots(&shots, None, &[], 30.0)
         );
         // Two still shots: the same as by length.
         let two = shots_of(&[(0.0, 12.0), (12.0, 20.0)]);
         assert_eq!(
-            shot_slots(&two, Some(&[0.1, 0.2]), 20.0).len(),
-            shot_slots(&two, None, 20.0).len()
+            shot_slots(&two, Some(&[0.1, 0.2]), &[], 20.0).len(),
+            shot_slots(&two, None, &[], 20.0).len()
         );
         // Not a number counts as ordinary.
         assert_eq!(shot_weight(f32::NAN), 1.0);
         assert_eq!(shot_weight(0.0), MIN_SHOT_WEIGHT);
         assert_eq!(shot_weight(100.0), MAX_SHOT_WEIGHT);
+    }
+
+    #[test]
+    fn a_look_alike_shot_shares_its_frame_only_when_the_budget_is_short() {
+        // 20 s, budget 10: a busy 10 s shot and a second one that looks like it. The busy shot
+        // could take 10 frames on its own, so the look-alike one shares its frame.
+        let shots = shots_of(&[(0.0, 10.0), (10.0, 20.0)]);
+        let busy = [8.0, 8.0];
+        let shared = shot_slots(&shots, Some(&busy), &[None, Some(0)], 20.0);
+        assert_eq!(shared.len(), 10);
+        assert!(shared.iter().all(|s| s.shot_start_s == 0.0), "{shared:?}");
+        // Without the look-alike, both get 5.
+        let apart = shot_slots(&shots, Some(&busy), &[], 20.0);
+        let first = apart.iter().filter(|s| s.shot_start_s == 0.0).count();
+        assert_eq!((first, apart.len() - first), (5, 5));
+        // Budget partly short: of three look-alike shots the longest gets the one frame left.
+        // 30 s, budget 15; a busy 14 s shot takes 14, the look-alikes (2, 6, 4 s) one between them.
+        let mixed = shots_of(&[(0.0, 14.0), (14.0, 16.0), (16.0, 22.0), (22.0, 26.0)]);
+        let slots = shot_slots(
+            &mixed,
+            Some(&[8.0, 0.1, 0.1, 0.1]),
+            &[None, Some(0), Some(0), Some(0)],
+            30.0,
+        );
+        let starts: Vec<f64> = slots.iter().map(|s| s.shot_start_s).collect();
+        assert_eq!(
+            starts.iter().filter(|t| **t == 0.0).count(),
+            14,
+            "{starts:?}"
+        );
+        assert_eq!(
+            starts.iter().filter(|t| **t == 16.0).count(),
+            1,
+            "{starts:?}"
+        );
+        assert_eq!(slots.len(), 15);
+        // With room in the budget a look-alike shot still gets its own frame: two still shots
+        // can use 5 each, and the second takes them.
+        let still = [0.1, 0.1];
+        let alike = shot_slots(&shots, Some(&still), &[None, Some(0)], 20.0);
+        assert_eq!(alike, shot_slots(&shots, Some(&still), &[], 20.0));
+        // No look-alike shots: the same as before.
+        assert_eq!(
+            shot_slots(&shots, Some(&busy), &[None, None], 20.0),
+            shot_slots(&shots, Some(&busy), &[], 20.0)
+        );
+    }
+
+    #[test]
+    fn over_the_cap_look_alike_shots_are_dropped_first() {
+        // 70 shots of 1 s: the ten longest would be kept by length; the last ten (1.5 s) look
+        // like the first one, so they go first and every other shot keeps its frame.
+        let spans: Vec<(f64, f64)> = (0..70)
+            .map(|i| {
+                let start = i as f64 * 1.5;
+                (start, start + if i >= 60 { 1.5 } else { 1.0 })
+            })
+            .collect();
+        let mut like = vec![None; 70];
+        like[60..].fill(Some(0));
+        let slots = shot_slots(&shots_of(&spans), None, &like, 105.0);
+        assert_eq!(slots.len(), MAX_FRAMES);
+        assert!(slots.iter().all(|s| s.shot_start_s < 90.0), "{slots:?}");
     }
 
     #[test]
@@ -2676,6 +2821,7 @@ mod tests {
             &mut request,
             &frames,
             &shots_of(&[(0.0, 2.0), (2.0, 3.0), (4.0, 6.0)]),
+            &[],
         );
         let texts: Vec<&str> = request
             .content
@@ -2688,6 +2834,52 @@ mod tests {
         assert_eq!(texts[1], "t=0:01 (shot 1 of 3, 0.0–2.0 s)");
         assert_eq!(texts[2], "t=0:04 (shot 3 of 3, 4.0–6.0 s)");
         assert!(texts[0].contains("an edit of 3 shots"));
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn shot_labels_name_the_look_alike_shots_without_a_frame() {
+        let frames: Vec<Frame> = [0.5, 4.5]
+            .iter()
+            .map(|t| Frame {
+                time_s: *t,
+                jpeg: vec![1],
+            })
+            .collect();
+        let shots = shots_of(&[(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0), (4.0, 5.0)]);
+        let instructions = |looks_like: &[Option<usize>]| {
+            let mut request = build_request(
+                Model::from_id("claude-haiku-4-5"),
+                &frames,
+                &[],
+                5.0,
+                SummaryLanguage::English,
+                MomentsMode::Full,
+            );
+            label_shots(&mut request, &frames, &shots, looks_like);
+            match &request.content[0] {
+                AiContent::Text(t) => t.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let text = instructions(&[None, None, Some(0), Some(0), None]);
+        assert!(
+            text.ends_with(
+                "A shot without a frame is not shown to you. Shots 3 and 4 have no frame of \
+                 their own: they are framed like shot 1, but what happens in them is not shown."
+            ),
+            "{text}"
+        );
+        // Shot 2 looks like nothing; shot 4 looks like shot 2, which has no frame either.
+        let text = instructions(&[None, None, Some(0), Some(1), None]);
+        assert!(
+            text.ends_with(
+                "A shot without a frame is not shown to you. Shot 3 has no frame of its own: it \
+                 is framed like shot 1, but what happens in it is not shown."
+            ),
+            "{text}"
+        );
+        assert!(instructions(&[]).ends_with("is not shown to you."));
     }
 
     #[cfg(feature = "frames")]
@@ -2708,9 +2900,9 @@ mod tests {
             )
         };
         let mut request = build();
-        label_shots(&mut request, &frames, &shots_of(&[(0.0, 6.0)]));
+        label_shots(&mut request, &frames, &shots_of(&[(0.0, 6.0)]), &[]);
         assert_eq!(request.content, build().content);
-        label_shots(&mut request, &frames, &shots_of(&[]));
+        label_shots(&mut request, &frames, &shots_of(&[]), &[]);
         assert_eq!(request.content, build().content);
     }
 
@@ -2729,7 +2921,12 @@ mod tests {
             SummaryLanguage::English,
             MomentsMode::Full,
         );
-        label_shots(&mut request, &frames, &shots_of(&[(0.0, 3.0), (4.0, 6.0)]));
+        label_shots(
+            &mut request,
+            &frames,
+            &shots_of(&[(0.0, 3.0), (4.0, 6.0)]),
+            &[],
+        );
         assert!(matches!(&request.content[1],
             AiContent::Text(t) if t == "t=0:03 (shot 2 of 2, 4.0–6.0 s)"));
     }
@@ -3025,7 +3222,7 @@ mod tests {
         // A pause around 1.0 s in the first shot; a line starting right at the cut (4.05 s,
         // too close to the shot's edge) and a long line's middle at 6.4 s in the second.
         let cues = [cue(0.0, 0.6), cue(1.4, 2.0), cue(4.05, 8.75)];
-        let planned = shot_times_with_cues(&shots, None, 8.0, &cues);
+        let planned = shot_times_with_cues(&shots, None, &[], 8.0, &cues);
         // Two frames per shot (the 8 s budget is four); the pause from 2.0 to 4.05 s has its
         // middle in the first shot's second half.
         assert_eq!(planned.len(), shot_times(&shots, 8.0).len(), "same budget");
@@ -3040,7 +3237,7 @@ mod tests {
         assert_eq!(planned[3].1, Some(CueMoment::LongCue));
         assert!((planned[3].0 - 6.4).abs() < 1e-9);
         // Without cues: the middles, as before.
-        let plain: Vec<f64> = shot_times_with_cues(&shots, None, 8.0, &[])
+        let plain: Vec<f64> = shot_times_with_cues(&shots, None, &[], 8.0, &[])
             .into_iter()
             .map(|(t, m)| {
                 assert_eq!(m, None);

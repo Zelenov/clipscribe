@@ -639,10 +639,12 @@ fn is_cut(a: &FrameFingerprint, b: &FrameFingerprint) -> bool {
 /// The average normalised grid of `frames`' non-blank ones, normalised again; `None` when every
 /// frame is blank.
 fn signature(frames: &[&FrameFingerprint]) -> Option<Vec<f64>> {
-    let grids: Vec<Vec<f64>> = frames
-        .iter()
-        .filter_map(|f| normalise(&f.fingerprint))
-        .collect();
+    signature_of(frames.iter().map(|f| f.fingerprint.as_slice()))
+}
+
+/// [`signature`] of bare grids.
+fn signature_of<'a>(grids: impl Iterator<Item = &'a [u8]>) -> Option<Vec<f64>> {
+    let grids: Vec<Vec<f64>> = grids.filter_map(normalise).collect();
     let len = grids.first()?.len();
     let mut mean = vec![0.0; len];
     let mut count = 0.0;
@@ -654,6 +656,34 @@ fn signature(frames: &[&FrameFingerprint]) -> Option<Vec<f64>> {
     }
     mean.iter_mut().for_each(|m| *m /= count);
     standardise(&mean, 1e-6)
+}
+
+/// Whether two shots of one edit show the same picture, from a few 8×8 grids of each (as
+/// [`FrameFingerprint::fingerprint`]): the same layout of light and dark (`1 − r` of their
+/// [`signature`]s under [`SAME_SHOT`], not turned: an edit does not rotate) and the same level
+/// of light (mean grids within [`CUT_LEVEL`]). A blank shot (black, a flat wall, small text on
+/// black) looks like nothing, so two different title cards never pass for one.
+#[cfg(any(feature = "frames", test))]
+pub(crate) fn same_picture(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    let (Some(sa), Some(sb)) = (
+        signature_of(a.iter().map(Vec::as_slice)),
+        signature_of(b.iter().map(Vec::as_slice)),
+    ) else {
+        return false;
+    };
+    let mean = |grids: &[Vec<u8>]| -> Vec<u8> {
+        let len = grids.first().map_or(0, Vec::len);
+        (0..len)
+            .map(|k| {
+                let sum: u32 = grids
+                    .iter()
+                    .map(|g| u32::from(g.get(k).copied().unwrap_or(0)))
+                    .sum();
+                (sum / grids.len() as u32) as u8
+            })
+            .collect()
+    };
+    1.0 - correlation(&sa, &sb) < SAME_SHOT && fingerprint_diff(&mean(a), &mean(b)) <= CUT_LEVEL
 }
 
 /// `fingerprint` with its mean subtracted and divided by its spread; `None` when it is blank

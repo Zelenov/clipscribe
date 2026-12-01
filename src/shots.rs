@@ -285,6 +285,85 @@ pub(crate) fn shot_activity<F: AsRef<[u8]>>(
         .collect()
 }
 
+/// For each shot, the earlier shot it looks the same as: see [`looks_like`].
+#[cfg(any(feature = "frames", test))]
+pub(crate) type LooksLike = Vec<Option<usize>>;
+
+/// Where in a shot [`looks_like`] takes the pictures it compares, as shares of the shot.
+#[cfg(any(feature = "frames", test))]
+const LOOK_AT: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// An 8×8 grid of average grey of a [`FRAME_WIDTH`]×[`FRAME_HEIGHT`] frame (the grey-frame twin
+/// of `frames::fingerprint`, which averages an RGB picture the same way), laid out as
+/// [`crate::FrameFingerprint::fingerprint`].
+#[cfg(any(feature = "frames", test))]
+fn grid(frame: &[u8]) -> Vec<u8> {
+    (0..8)
+        .flat_map(|gy| (0..8).map(move |gx| (gx, gy)))
+        .map(|(gx, gy)| {
+            let (x0, x1) = (gx * FRAME_WIDTH / 8, (gx + 1) * FRAME_WIDTH / 8);
+            let (y0, y1) = (gy * FRAME_HEIGHT / 8, (gy + 1) * FRAME_HEIGHT / 8);
+            let mut sum = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += u32::from(frame.get(y * FRAME_WIDTH + x).copied().unwrap_or(0));
+                }
+            }
+            (sum / ((x1 - x0) * (y1 - y0)).max(1) as u32) as u8
+        })
+        .collect()
+}
+
+/// For each shot of `shots`, the earlier shot it looks the same as
+/// ([`crate::groups::same_picture`] on its pictures at a quarter, half and three quarters of
+/// it), if any: the first such shot that does not itself look like an earlier one, so look-alike
+/// shots point at one shot of their group. `frames` and `times_s` are those [`find_shots`] was
+/// given. A shot without a picture inside looks like nothing.
+#[cfg(any(feature = "frames", test))]
+pub(crate) fn looks_like<F: AsRef<[u8]>>(
+    frames: &[F],
+    times_s: &[f64],
+    shots: &Shots,
+) -> LooksLike {
+    let n = frames.len().min(times_s.len());
+    let times = &times_s[..n];
+    let grids: Vec<Vec<Vec<u8>>> = shots
+        .shots
+        .iter()
+        .map(|shot| {
+            let from = times.partition_point(|t| *t < shot.start_s);
+            let to = times.partition_point(|t| *t < shot.end_s).max(from);
+            if from == to {
+                return Vec::new();
+            }
+            let mut picked: Vec<usize> = LOOK_AT
+                .iter()
+                .map(|share| {
+                    let t = shot.start_s + (shot.end_s - shot.start_s) * share;
+                    times[from..to]
+                        .partition_point(|x| *x < t)
+                        .min(to - from - 1)
+                        + from
+                })
+                .collect();
+            picked.dedup();
+            picked.iter().map(|i| grid(frames[*i].as_ref())).collect()
+        })
+        .collect();
+    let mut like: Vec<Option<usize>> = vec![None; grids.len()];
+    for i in 1..grids.len() {
+        if grids[i].is_empty() {
+            continue;
+        }
+        like[i] = (0..i).find(|j| {
+            like[*j].is_none()
+                && !grids[*j].is_empty()
+                && crate::groups::same_picture(&grids[*j], &grids[i])
+        });
+    }
+    like
+}
+
 /// The frames that start a cut; flashes are skipped.
 fn cuts(f: &[&[u8]], d: &[f32], score: &[f32], n: usize, second: usize) -> Vec<usize> {
     let mut cuts = Vec::new();
@@ -368,6 +447,20 @@ mod tests {
                 let x = (p % FRAME_WIDTH) as u32;
                 let y = (p / FRAME_WIDTH) as u32;
                 ((x * 7 + y * 13 + seed * 97 + (x * y * seed) % 41) % 200 + 30) as u8
+            })
+            .collect()
+    }
+
+    /// [`picture`] whose 8×8 layout of light and dark also depends on the seed, as two different
+    /// camera set-ups (`picture`s share their coarse gradient).
+    fn scene(seed: u32) -> Vec<u8> {
+        picture(seed)
+            .iter()
+            .enumerate()
+            .map(|(p, v)| {
+                let cell = (p / FRAME_WIDTH * 8 / FRAME_HEIGHT * 8 + p % FRAME_WIDTH / 8) as u32;
+                let level = (cell + seed * 97).wrapping_mul(2_654_435_761) >> 26;
+                (u32::from(*v) / 4 + level * 2) as u8
             })
             .collect()
     }
@@ -472,6 +565,59 @@ mod tests {
         let activity = shot_activity(&frames, &times, &shots);
         assert_eq!(activity[0], mad(&frames[0], &frames[2]));
         assert_eq!(activity[1], 0.0);
+    }
+
+    #[test]
+    fn a_shot_that_comes_back_looks_like_its_first_appearance() {
+        // A, B, A, B, C: two cameras cut back and forth, then something new.
+        let (a, b, c) = (scene(1), scene(2), scene(3));
+        let mut frames = Vec::new();
+        for p in [&a, &b, &a, &b, &c] {
+            frames.extend(hold(p, 30, frames.len()));
+        }
+        let times: Vec<f64> = (0..frames.len()).map(|i| i as f64 / FPS).collect();
+        let shots = run(frames.clone());
+        assert_eq!(shots.shots.len(), 5, "{shots:?}");
+        assert_eq!(
+            looks_like(&frames, &times, &shots),
+            vec![None, None, Some(0), Some(1), None]
+        );
+    }
+
+    #[test]
+    fn the_same_layout_in_other_light_and_blank_shots_look_like_nothing() {
+        let a = scene(1);
+        let dark: Vec<u8> = a.iter().map(|v| v / 3).collect();
+        let black = vec![0u8; PIXELS];
+        let mut frames = Vec::new();
+        for p in [&a, &dark, &black, &a, &black] {
+            frames.extend(hold(p, 30, frames.len()));
+        }
+        let times: Vec<f64> = (0..frames.len()).map(|i| i as f64 / FPS).collect();
+        let shots = run(frames.clone());
+        assert_eq!(shots.shots.len(), 5, "{shots:?}");
+        // The darker copy is another shot; the two black ones are not "the same" either.
+        assert_eq!(
+            looks_like(&frames, &times, &shots),
+            vec![None, None, None, Some(0), None]
+        );
+        // A shot without a picture inside looks like nothing.
+        let empty = Shots {
+            shots: vec![
+                Shot {
+                    start_s: 0.0,
+                    end_s: 1.0,
+                    enters_by: None,
+                },
+                Shot {
+                    start_s: 50.0,
+                    end_s: 51.0,
+                    enters_by: Some(TransitionKind::Cut),
+                },
+            ],
+            transitions: Vec::new(),
+        };
+        assert_eq!(looks_like(&frames, &times, &empty), vec![None, None]);
     }
 
     #[test]

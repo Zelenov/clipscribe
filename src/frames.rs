@@ -43,6 +43,9 @@ pub(crate) struct Sampled {
     pub(crate) fingerprints: Vec<crate::FrameFingerprint>,
     /// The shots the frames were chosen by ([`FrameSampling::Shots`] with at least one found).
     pub(crate) shots: Option<Shots>,
+    /// With `shots`, the earlier shot each one looks the same as
+    /// ([`crate::shots::looks_like`], same order); empty without.
+    pub(crate) looks_like: Vec<Option<usize>>,
     /// For each frame, the subtitle moment it was taken for, if any (same order as `frames`).
     pub(crate) cue_moments: Vec<Option<CueMoment>>,
     /// The fingerprint of every picture decoded, sent or not, in time order: what pauses are
@@ -53,7 +56,8 @@ pub(crate) struct Sampled {
 
 /// The frames of the clip at `video` (open as `clip`, `duration_s` long) for `sampling`. With
 /// [`FrameSampling::Shots`] this reads the clip once to find its shots ([`detect_shots`]) and
-/// takes a frame from the middle of each ([`shot_times`](crate::shot_times)); with no shots
+/// takes a frame from the middle of each ([`shot_times`](crate::shot_times)), more from busy
+/// ones, a look-alike shot only from what the others leave; with no shots
 /// found it falls back to key frames. `cues` (the clip's subtitles, empty when it has none)
 /// move key frames and shot frames to pauses and line changes, never adding a frame.
 pub(crate) fn sample_clip(
@@ -68,12 +72,12 @@ pub(crate) fn sample_clip(
     if sampling != FrameSampling::Shots {
         return clip.sample_with_fingerprints(duration_s, sampling, cues, cancel, on_frame);
     }
-    let (shots, activity) = match detect_shots_with_activity(video, cancel) {
+    let (shots, activity, looks_like) = match detect_shots_with_activity(video, cancel) {
         Ok(found) => found,
         Err(Error::Cancelled) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let planned = shot_times_with_cues(&shots, Some(&activity), duration_s, cues);
+    let planned = shot_times_with_cues(&shots, Some(&activity), &looks_like, duration_s, cues);
     if planned.is_empty() {
         return clip.sample_with_fingerprints(
             duration_s,
@@ -88,6 +92,7 @@ pub(crate) fn sample_clip(
         .sample_at(&times, cancel, &mut on_frame)?
         .map(|sampled| Sampled {
             shots: Some(shots),
+            looks_like,
             cue_moments: planned
                 .iter()
                 .map(|(_, moment)| *moment)
@@ -490,6 +495,7 @@ impl Clip {
             frames,
             fingerprints,
             shots: None,
+            looks_like: Vec::new(),
             cue_moments,
             probes,
         }))
@@ -532,6 +538,7 @@ impl Clip {
             probes: fingerprints.clone(),
             fingerprints,
             shots: None,
+            looks_like: Vec::new(),
         }))
     }
 
@@ -739,15 +746,16 @@ fn route_streams(pipeline: &gst::Pipeline, decode: &gst::Element, video_in: gst:
 /// frame is kept in memory (2.3 KB), so a clip over [`MAX_DURATION_S`] is refused with
 /// [`Error::TooLong`]. Frames are not rotated (cuts do not depend on it); times are the clip's.
 pub fn detect_shots(video: &Path, cancel: &AtomicBool) -> Result<Shots, Error> {
-    detect_shots_with_activity(video, cancel).map(|(shots, _)| shots)
+    detect_shots_with_activity(video, cancel).map(|(shots, ..)| shots)
 }
 
-/// [`detect_shots`] and how busy each shot is ([`crate::shots::shot_activity`], same order), from
-/// the same decode.
+/// [`detect_shots`], how busy each shot is ([`crate::shots::shot_activity`]) and which earlier
+/// shot each looks the same as ([`crate::shots::looks_like`]), both in shot order, from the same
+/// decode.
 pub(crate) fn detect_shots_with_activity(
     video: &Path,
     cancel: &AtomicBool,
-) -> Result<(Shots, Vec<f32>), Error> {
+) -> Result<(Shots, Vec<f32>, crate::shots::LooksLike), Error> {
     if let Some(duration_s) = clip_duration_s(video).filter(|d| *d > MAX_DURATION_S) {
         return Err(Error::TooLong(duration_s));
     }
@@ -836,7 +844,8 @@ pub(crate) fn detect_shots_with_activity(
     }
     let shots = find_shots(&frames, &times, last_end);
     let activity = crate::shots::shot_activity(&frames, &times, &shots);
-    Ok((shots, activity))
+    let looks_like = crate::shots::looks_like(&frames, &times, &shots);
+    Ok((shots, activity, looks_like))
 }
 
 /// The picture of the video at `path` as the description file records it (see
@@ -1464,6 +1473,66 @@ mod tests {
         .is_none());
     }
 
+    /// `tests/clips/look-alike-edit.mp4`: two cameras cut back and forth every 1.5 s for 12 s
+    /// (the turning Earth, a test pattern), then 12 s of the game of life. The shots that come
+    /// back look like the camera's first one, and share its frame with the busy last shot taking
+    /// the budget; every frame is still inside a shot, and the frame count is the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shots_sampling_lets_look_alike_shots_share_a_frame() {
+        let path = repo().join("tests/clips/look-alike-edit.mp4");
+        let clip = Clip::open(&path, Duration::from_secs(20)).expect("opens");
+        let duration = clip.duration_s().expect("duration");
+        let cancel = AtomicBool::new(false);
+        let (shots, activity, looks_like) =
+            detect_shots_with_activity(&path, &cancel).expect("shots");
+        assert_eq!(shots.shots.len(), 9, "{shots:?}");
+        assert_eq!(
+            looks_like,
+            vec![
+                None,
+                None,
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(1),
+                None
+            ]
+        );
+        let alone: Vec<f64> = shot_times_with_cues(&shots, Some(&activity), &[], duration, &[])
+            .iter()
+            .map(|(t, _)| *t)
+            .collect();
+        let shared: Vec<f64> =
+            shot_times_with_cues(&shots, Some(&activity), &looks_like, duration, &[])
+                .iter()
+                .map(|(t, _)| *t)
+                .collect();
+        eprintln!("alone {alone:.2?}\nshared {shared:.2?}");
+        assert_eq!(shared.len(), alone.len());
+        let life = |times: &[f64]| times.iter().filter(|t| **t > 12.1).count();
+        assert!(life(&shared) > life(&alone), "{shared:?}");
+        // The first shot of each camera keeps its frame.
+        for shot in &shots.shots[..2] {
+            assert!(shared.iter().any(|t| *t > shot.start_s && *t < shot.end_s));
+        }
+        let sampled = sample_clip(
+            &path,
+            &clip,
+            duration,
+            FrameSampling::Shots,
+            &[],
+            &cancel,
+            |_, _| {},
+        )
+        .expect("frames")
+        .expect("not cancelled");
+        assert_eq!(sampled.looks_like, looks_like);
+        assert_eq!(sampled.frames.len(), shared.len());
+    }
+
     /// `tests/clips/stitched.mp4`: 12 s of the slowly turning Earth (the last 4 s held), then 8 s
     /// of fractal zoom and 8 s of the game of life. With shots sampling, the two busy parts get
     /// more of the budget than by length alone, and the Earth less; the frame count does not drop.
@@ -1474,13 +1543,17 @@ mod tests {
         let clip = Clip::open(&path, Duration::from_secs(20)).expect("opens");
         let duration = clip.duration_s().expect("duration");
         let cancel = AtomicBool::new(false);
-        let (shots, activity) = detect_shots_with_activity(&path, &cancel).expect("shots");
+        let (shots, activity, looks_like) =
+            detect_shots_with_activity(&path, &cancel).expect("shots");
         assert_eq!(activity.len(), shots.shots.len());
+        // The Earth, the fractal and the game of life look like nothing else.
+        assert_eq!(looks_like, vec![None; shots.shots.len()]);
         let by_length = crate::describe::shot_times(&shots, duration);
-        let by_activity: Vec<f64> = shot_times_with_cues(&shots, Some(&activity), duration, &[])
-            .iter()
-            .map(|(t, _)| *t)
-            .collect();
+        let by_activity: Vec<f64> =
+            shot_times_with_cues(&shots, Some(&activity), &looks_like, duration, &[])
+                .iter()
+                .map(|(t, _)| *t)
+                .collect();
         let earth = |times: &[f64]| times.iter().filter(|t| **t < 12.0).count();
         assert!(by_activity.len() >= by_length.len());
         assert!(earth(&by_activity) < earth(&by_length), "{by_activity:?}");
