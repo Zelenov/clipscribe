@@ -1,3 +1,10 @@
+# 0.22.0
+## Added
+- `Description::shots_without_frame` counts the shots of a `--frames shots` edit the model did not see (over 60 shots); the text output adds `· N shots without a frame`, `--json` adds `shots_without_frame` when it is not 0 (#40).
+
+## Changed
+- `Description` has a new field, `shots_without_frame`: code that builds one needs it, or `..Description::default()` (frename: tests that build a `Description`). Clips cached by a folder run before this version report 0.
+
 # 0.21.2
 ## Changed
 - `FrameSampling::Shots` (`--frames shots`, experimental): a shot that looks the same as an

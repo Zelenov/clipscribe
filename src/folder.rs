@@ -577,6 +577,8 @@ mod run {
         pub(crate) request: AiRequest,
         /// The clip's pauses ([`crate::describe::find_pauses`]): measured here, not asked.
         pub(crate) pauses: Option<Vec<crate::Pause>>,
+        /// See [`Description::shots_without_frame`].
+        pub(crate) shots_without_frame: usize,
     }
 
     /// Read `video`'s frames and build the request describing it (with tag suggestions from
@@ -634,6 +636,9 @@ mod run {
         if let Some(shots) = &shots {
             crate::describe::label_shots(&mut request, &frames, shots, &looks_like);
         }
+        let shots_without_frame = shots.as_ref().map_or(0, |shots| {
+            crate::describe::shots_without_frame(&frames, shots, &looks_like)
+        });
         add_instructions(
             &mut request,
             options.instructions.as_deref(),
@@ -644,6 +649,7 @@ mod run {
             fingerprints,
             request,
             pauses,
+            shots_without_frame,
         })
     }
 
@@ -715,6 +721,7 @@ mod run {
                 fingerprints,
                 request,
                 pauses,
+                shots_without_frame,
             } = prepare(
                 video,
                 subtitles,
@@ -768,6 +775,7 @@ mod run {
             let frame_times: Vec<f64> = fingerprints.iter().map(|f| f.time_s).collect();
             crate::describe::snap_markers(&mut description, &frame_times);
             description.pauses = pauses;
+            description.shots_without_frame = shots_without_frame;
             Ok(Some(DescribedClip {
                 description,
                 tags,
@@ -1753,6 +1761,34 @@ mod tests {
             assert!(tagged.contains("<notes>") && tagged.contains("not in the tag list"));
             // The tag list comes before the notes, which come last.
             assert!(tagged.find("Tags:").expect("tags") < tagged.find("<notes>").expect("notes"));
+        }
+
+        /// `tests/clips/look-alike-edit.mp4` with `--frames shots`: the camera shots that come
+        /// back share the first ones' frames, so the model sees every shot and none is counted
+        /// as without a frame; other sampling counts none either.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn shots_sampling_counts_the_shots_without_a_frame() {
+            let video =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/clips/look-alike-edit.mp4");
+            let counted = |frame_sampling: FrameSampling| {
+                let options = Options {
+                    frame_sampling,
+                    ..options()
+                };
+                prepare(
+                    &video,
+                    &[],
+                    None,
+                    &options,
+                    &AtomicBool::new(false),
+                    &mut |_| {},
+                )
+                .expect("prepared")
+                .shots_without_frame
+            };
+            assert_eq!(counted(FrameSampling::Shots), 0);
+            assert_eq!(counted(FrameSampling::KeyFrames), 0);
         }
 
         /// What the mock server's answer costs (its 3,000 in / 40 out tokens).

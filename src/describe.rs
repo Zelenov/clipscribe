@@ -361,6 +361,12 @@ pub struct Description {
     /// ([`parse_answer`]) rather than by [`crate::describe`]. `Some(vec![])`: looked for, none
     /// found.
     pub pauses: Option<Vec<Pause>>,
+    /// How many shots of the clip the model did not see, with [`FrameSampling::Shots`]: over
+    /// [`MAX_FRAMES`] shots, look-alike shots and then the shortest get no frame. A shot that
+    /// shares the frame of a shot it looks like is not counted. What happens in these shots may
+    /// be missing from the moments. 0 with any other sampling, for an answer read on its own
+    /// ([`parse_answer`]), and for a folder-cache entry written before 0.22.
+    pub shots_without_frame: usize,
 }
 
 /// Where to take frames in a clip `duration_s` long: one every 2 s, at most 60 (a longer clip
@@ -1069,6 +1075,56 @@ pub fn add_instructions(request: &mut AiRequest, notes: Option<&str>, with_tags:
     ));
 }
 
+/// The shot (index into `shots`) a frame at `time_s` is from: the one it falls in, or the
+/// nearest. 0 when there are no shots.
+#[cfg(feature = "frames")]
+fn shot_of(shots: &crate::shots::Shots, time_s: f64) -> usize {
+    (0..shots.shots.len())
+        .min_by(|a, b| {
+            let gap = |i: usize| {
+                let shot = &shots.shots[i];
+                (shot.start_s - time_s).max(time_s - shot.end_s).max(0.0)
+            };
+            gap(*a).total_cmp(&gap(*b))
+        })
+        .unwrap_or(0)
+}
+
+/// For each of `shots`, whether one of `frames` is from it (see [`shot_of`]).
+#[cfg(feature = "frames")]
+fn framed_shots(frames: &[Frame], shots: &crate::shots::Shots) -> Vec<bool> {
+    let mut has_frame = vec![false; shots.shots.len()];
+    for frame in frames {
+        if let Some(seen) = has_frame.get_mut(shot_of(shots, frame.time_s)) {
+            *seen = true;
+        }
+    }
+    has_frame
+}
+
+/// How many of `shots` the model does not see at all, for [`Description::shots_without_frame`]:
+/// none of `frames` is from them, and they do not look like a shot that has a frame (`looks_like`,
+/// one entry per shot, see [`crate::shots::looks_like`]; empty for none), which the request names
+/// ([`label_shots`]).
+#[cfg(feature = "frames")]
+pub(crate) fn shots_without_frame(
+    frames: &[Frame],
+    shots: &crate::shots::Shots,
+    looks_like: &[Option<usize>],
+) -> usize {
+    let has_frame = framed_shots(frames, shots);
+    (0..has_frame.len())
+        .filter(|i| {
+            !has_frame[*i]
+                && !looks_like
+                    .get(*i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|leader| has_frame.get(leader) == Some(&true))
+        })
+        .count()
+}
+
 /// For a clip sampled by [`FrameSampling::Shots`]: adds the shot each frame is from to the `t=`
 /// line before it (`t=0:07 (shot 3 of 10, 3.6–9.7 s)`) and one paragraph to the instructions that
 /// says what it means, so the model can put a segment's start or end on a cut. `frames` are the
@@ -1092,25 +1148,14 @@ pub(crate) fn label_shots(
     if count < 2 {
         return;
     }
-    let mut has_frame = vec![false; count];
+    let has_frame = framed_shots(frames, shots);
     let mut times = request.content.iter_mut().filter_map(|item| match item {
         AiContent::Text(text) if text.starts_with("t=") => Some(text),
         _ => None,
     });
     for frame in frames {
         let Some(text) = times.next() else { return };
-        let nearest = (0..count)
-            .min_by(|a, b| {
-                let gap = |i: usize| {
-                    let shot = &shots.shots[i];
-                    (shot.start_s - frame.time_s)
-                        .max(frame.time_s - shot.end_s)
-                        .max(0.0)
-                };
-                gap(*a).total_cmp(&gap(*b))
-            })
-            .unwrap_or(0);
-        has_frame[nearest] = true;
+        let nearest = shot_of(shots, frame.time_s);
         let shot = &shots.shots[nearest];
         text.push_str(&format!(
             " (shot {} of {count}, {:.1}–{:.1} s)",
@@ -1332,6 +1377,7 @@ pub fn parse_answer(
         lang: parse_lang(&response.json["lang"]),
         markers,
         pauses: None,
+        shots_without_frame: 0,
     })
 }
 
@@ -2834,6 +2880,46 @@ mod tests {
         assert_eq!(texts[1], "t=0:01 (shot 1 of 3, 0.0–2.0 s)");
         assert_eq!(texts[2], "t=0:04 (shot 3 of 3, 4.0–6.0 s)");
         assert!(texts[0].contains("an edit of 3 shots"));
+    }
+
+    /// A shot counts as seen when a frame falls in it (or, for a frame between shots, when it is
+    /// the nearest), or when it looks like a shot that has a frame; the rest are counted.
+    #[cfg(feature = "frames")]
+    #[test]
+    fn shots_without_frame_counts_the_shots_the_model_does_not_see() {
+        let frames = |times: &[f64]| -> Vec<Frame> {
+            times
+                .iter()
+                .map(|t| Frame {
+                    time_s: *t,
+                    jpeg: vec![1],
+                })
+                .collect()
+        };
+        let shots = shots_of(&[(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0), (4.0, 5.0)]);
+        assert_eq!(shots_without_frame(&frames(&[0.5, 4.5]), &shots, &[]), 3);
+        assert_eq!(
+            shots_without_frame(&frames(&[0.2, 0.8, 4.5]), &shots, &[]),
+            3
+        );
+        assert_eq!(
+            shots_without_frame(&frames(&[0.5, 1.5, 2.5, 3.5, 4.5]), &shots, &[]),
+            0
+        );
+        assert_eq!(shots_without_frame(&frames(&[]), &shots, &[]), 5);
+        // Past the end: the last shot is the nearest.
+        assert_eq!(shots_without_frame(&frames(&[5.5]), &shots, &[]), 4);
+        // Shots 3 and 4 look like shot 1, which has a frame: seen. Shot 2 looks like shot 4,
+        // which has none: not seen.
+        let like = [None, Some(3), Some(0), Some(0), None];
+        assert_eq!(shots_without_frame(&frames(&[0.5, 4.5]), &shots, &like), 1);
+        // Over the cap: 75 one-second shots, 60 frames from the first 60.
+        let many: Vec<(f64, f64)> = (0..75).map(|i| (f64::from(i), f64::from(i + 1))).collect();
+        let times: Vec<f64> = (0..60).map(|i| f64::from(i) + 0.5).collect();
+        assert_eq!(
+            shots_without_frame(&frames(&times), &shots_of(&many), &[]),
+            15
+        );
     }
 
     #[cfg(feature = "frames")]
