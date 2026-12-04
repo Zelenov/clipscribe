@@ -1306,16 +1306,27 @@ fn pauses_json(description: &clipscribe::Description) -> serde_json::Value {
     }
 }
 
+/// ` · 15 shots without a frame` for the header line when some shots got no frame of their own
+/// (`--frames shots`), else nothing.
+fn shots_without_frame_note(description: &clipscribe::Description) -> String {
+    match description.shots_without_frame {
+        0 => String::new(),
+        1 => " · 1 shot without a frame".to_string(),
+        n => format!(" · {n} shots without a frame"),
+    }
+}
+
 /// A described clip as text: the header line (length, frames, cost, whether it came from the
 /// cache), the summary, the moments and, when a vocabulary was used, the tags.
 fn print_clip(video: &Path, record: &ClipRecord, cached: bool) {
     let clip = &record.clip;
     let model = Model::from_id(&record.model);
     println!(
-        "{}  {} · {} frames · ${:.4}{}",
+        "{}  {} · {} frames{} · ${:.4}{}",
         video.display(),
         format_time(clip.duration_s),
         clip.frames.len(),
+        shots_without_frame_note(&clip.description),
         model.cost_usd(clip.usage),
         if cached { " · cached" } else { "" }
     );
@@ -1371,7 +1382,8 @@ fn print_groups(videos: &[&Path], grouping: &Grouping) {
 
 /// A described clip as JSON; `tags` and `new_tag_ideas` only when a vocabulary was used,
 /// `cached` only when it came from the cache (its `usage` and `cost_usd` are then what it cost when
-/// it was described, not anything this run spent), and with --groups (`groups`: the whole grouping and
+/// it was described, not anything this run spent), `shots_without_frame` only when some shots got
+/// no frame of their own (`--frames shots`), and with --groups (`groups`: the whole grouping and
 /// this clip's part of it) `group`, `group_label`, `stretches` and each moment's `group`.
 fn clip_to_json(
     video: &Path,
@@ -1407,6 +1419,9 @@ fn clip_to_json(
         "markers": markers_json(&clip.description),
         "pauses": pauses_json(&clip.description),
     });
+    if clip.description.shots_without_frame > 0 {
+        value["shots_without_frame"] = json!(clip.description.shots_without_frame);
+    }
     if let Some(tags) = &clip.tags {
         value["tags"] = json!(tags
             .tags
@@ -2052,6 +2067,28 @@ mod tests {
         );
         let json = clip_to_json(Path::new("hike.mp4"), &described, false, None);
         assert_eq!(json["pauses"][0], json!({"start_s": 12.0, "end_s": 14.5}));
+    }
+
+    /// Shots without a frame (`--frames shots`) are noted in the header line and in --json, and
+    /// with none there is neither the note nor the field.
+    #[test]
+    fn shots_without_a_frame_are_noted_only_when_there_are_some() {
+        let mut record = sample_without_tags();
+        assert_eq!(shots_without_frame_note(&record.clip.description), "");
+        let json = clip_to_json(Path::new("edit.mp4"), &record, false, None);
+        assert!(json.get("shots_without_frame").is_none());
+        record.clip.description.shots_without_frame = 1;
+        assert_eq!(
+            shots_without_frame_note(&record.clip.description),
+            " · 1 shot without a frame"
+        );
+        record.clip.description.shots_without_frame = 15;
+        assert_eq!(
+            shots_without_frame_note(&record.clip.description),
+            " · 15 shots without a frame"
+        );
+        let json = clip_to_json(Path::new("edit.mp4"), &record, false, None);
+        assert_eq!(json["shots_without_frame"], 15);
     }
 
     #[test]

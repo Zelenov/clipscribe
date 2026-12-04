@@ -1,3 +1,15 @@
+# NEXT
+## Added
+- `Description::shots_without_frame`: with `FrameSampling::Shots` (`--frames shots`), how many
+  shots of the edit have no frame of their own (over 60 shots the shortest are left out, and a
+  shot that looks like an earlier one may share its frame), so you know which descriptions may
+  miss part of an edit. The text output says `· 15 shots without a frame` in the header line, and
+  `--json` has `shots_without_frame` when it is not 0. It is 0 with any other sampling (#40).
+
+## Changed
+- `Description` has a new field, `shots_without_frame`: code that builds one needs it, or
+  `..Description::default()` (frename: tests that build a `Description`).
+
 # 0.21.2
 ## Changed
 - `FrameSampling::Shots` (`--frames shots`, experimental): a shot that looks the same as an

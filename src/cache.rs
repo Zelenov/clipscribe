@@ -358,6 +358,7 @@ fn record_to_json(record: &ClipRecord) -> Value {
             "start_s": p.start_s,
             "end_s": p.end_s,
         })).collect::<Vec<_>>()),
+        "shots_without_frame": clip.description.shots_without_frame,
         "tags": clip.tags.as_ref().map(|tags| json!({
             "tags": tags.tags.iter().map(|t| json!({
                 "name": t.name,
@@ -497,6 +498,10 @@ fn record_from_json(value: &Value) -> Option<ClipRecord> {
                 lang: string(&value["lang"]),
                 markers,
                 pauses,
+                // Absent in lines written before it was counted.
+                shots_without_frame: value["shots_without_frame"]
+                    .as_u64()
+                    .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
             },
             tags,
             usage: AiUsage {
@@ -565,6 +570,7 @@ mod tests {
                         start_s: 3.0,
                         end_s: 5.5,
                     }]),
+                    shots_without_frame: 7,
                 },
                 tags: Some(TagSuggestions {
                     tags: vec![TagSuggestion {
@@ -763,9 +769,11 @@ mod tests {
         let object = line.as_object_mut().expect("object");
         object.remove("markers");
         object.remove("pauses");
+        object.remove("shots_without_frame");
         let back = record_from_json(&line).expect("record");
         assert!(back.clip.description.markers.is_empty());
         assert_eq!(back.clip.description.pauses, None);
+        assert_eq!(back.clip.description.shots_without_frame, 0);
     }
 
     #[test]
