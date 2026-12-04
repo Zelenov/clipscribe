@@ -219,16 +219,17 @@ then:
    result (`Description` notes "N short shots not sampled"). `estimate_usage` must then count
    shots, or price the cap, so the estimate stays an upper bound. Built (#40, step 4): the
    budget is `max(frame_count, shots)` up to `MAX_FRAMES`, and the estimate prices
-   `MAX_FRAMES`. The note is `Description::shots_without_frame`, the number of shots no frame
-   sent is from (counted the way the request labels frames with their shot); the CLI prints
+   `MAX_FRAMES`. The note is `Description::shots_without_frame`, the number of shots the
+   model does not see: no frame sent is from them (counted the way the request labels frames
+   with their shot), and they do not look like a shot that has one. The CLI prints
    `· N shots without a frame` in the header line and `--json` has `shots_without_frame` when it
-   is not 0. Decisions made without the owner: it counts every shot without a frame of its own,
-   not only those dropped over `MAX_FRAMES`, since a look-alike shot that shares a frame is also
-   unseen in what happens in it (the request says so); it is a count, not a list of shots, since
-   the shots themselves are `detect_shots`' job; and it lives on `Description`, next to
-   `pauses`, so the folder cache keeps it and `describe`, `describe_with_tags` and folder runs
-   all carry it without a new field on each of their results. On
-   `tests/clips/look-alike-edit.mp4` it is 6 (of 9 shots).
+   is not 0. Decisions made without the owner: a look-alike shot that shares a framed shot's
+   frame is not counted (the request names it, and counting it would flag every two-camera
+   edit, the PR #77 review); it is a count, not a list of shots, since the shots themselves are
+   `detect_shots`' job; and it lives on `Description`, next to `pauses`, so the folder cache
+   keeps it and `describe`, `describe_with_tags` and folder runs all carry it without a new
+   field on each of their results. On `tests/clips/look-alike-edit.mp4` it is 0: the six camera
+   shots without a frame of their own all look like a framed one.
 
 The frames sent are labelled with their shot (`shot 3 of 11, 0:07.3–0:09.8`) in the request, so
 the model's moments can follow real shot boundaries. `important`-mode moments and the main range

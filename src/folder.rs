@@ -637,7 +637,7 @@ mod run {
             crate::describe::label_shots(&mut request, &frames, shots, &looks_like);
         }
         let shots_without_frame = shots.as_ref().map_or(0, |shots| {
-            crate::describe::shots_without_frame(&frames, shots)
+            crate::describe::shots_without_frame(&frames, shots, &looks_like)
         });
         add_instructions(
             &mut request,
@@ -1764,8 +1764,8 @@ mod tests {
         }
 
         /// `tests/clips/look-alike-edit.mp4` with `--frames shots`: the camera shots that come
-        /// back share the first ones' frames, and the description says how many shots got no
-        /// frame of their own; other sampling counts none.
+        /// back share the first ones' frames, so the model sees every shot and none is counted
+        /// as without a frame; other sampling counts none either.
         #[cfg(target_os = "linux")]
         #[test]
         fn shots_sampling_counts_the_shots_without_a_frame() {
@@ -1787,7 +1787,7 @@ mod tests {
                 .expect("prepared")
                 .shots_without_frame
             };
-            assert_eq!(counted(FrameSampling::Shots), 6);
+            assert_eq!(counted(FrameSampling::Shots), 0);
             assert_eq!(counted(FrameSampling::KeyFrames), 0);
         }
 
