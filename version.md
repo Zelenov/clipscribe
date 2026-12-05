@@ -1,3 +1,8 @@
+# NEXT
+## Added
+- Library: `DescribeFile::apply_edits` applies an editor's marker edits (`describe_file::Edit::Set` / `Delete`) to a description file by the format's rules: ids kept, a moved part becomes a moment, the parts still cover the clip, everything sorted (frename#666).
+- Library: `marker_title_and_description` gives a marker's title and its description, left out when it only repeats the title.
+
 # 0.22.0
 ## Added
 - `Description::shots_without_frame` counts the shots of a `--frames shots` edit the model did not see (over 60 shots); the text output adds `· N shots without a frame`, `--json` adds `shots_without_frame` when it is not 0 (#40).

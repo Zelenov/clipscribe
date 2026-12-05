@@ -1595,6 +1595,16 @@ pub const MAX_TITLE_CHARS: usize = 40;
 /// The most words in a [`Segment::title`].
 pub const MAX_TITLE_WORDS: usize = 5;
 
+/// A marker's title ([`marker_title`]) and its description: `description` trimmed, left out
+/// when it is empty or only says the title again.
+pub fn marker_title_and_description(title: &str, description: &str) -> (String, Option<String>) {
+    let title = marker_title(title, description);
+    let description = description.trim();
+    let description =
+        (!description.is_empty() && description != title).then(|| description.to_string());
+    (title, description)
+}
+
 /// A marker title from the model's `title`, or from `description` when that is empty: at most
 /// [`MAX_TITLE_WORDS`] words and [`MAX_TITLE_CHARS`] characters (cut at a word), one line,
 /// without a full stop and without `@pN` mentions.
