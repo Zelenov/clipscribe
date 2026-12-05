@@ -1175,8 +1175,12 @@ fn a_moved_resized_or_pointed_part_becomes_a_moment_and_its_stretch_goes_to_the_
 fn a_time_off_by_less_than_a_millisecond_is_not_a_move() {
     let mut file = edited_base();
     let part = marker("b00000", By::User, 10.0004, Some(19.9996), "Market");
-    assert!(file.apply_edits([Edit::Set(part.clone())]));
-    assert_eq!(file.parts.as_ref().unwrap()[1], part);
+    assert!(file.apply_edits([Edit::Set(part)]));
+    assert_eq!(
+        file.parts.as_ref().unwrap()[1],
+        marker("b00000", By::User, 10.0, Some(20.0), "Market"),
+        "the file's own times are kept"
+    );
     assert_eq!(file.moments.as_ref().unwrap().len(), 1);
 }
 
@@ -1217,7 +1221,10 @@ fn a_gap_between_two_peoples_parts_gets_a_new_ai_part_and_a_persons_part_never_m
     assert_eq!((&parts[0], &parts[2]), (&first, &last));
     assert_eq!(parts[1].by, By::Ai);
     assert!(is_short_id(&parts[1].id));
-    assert!(!file.ids().is_empty() && parts[1].id != "b00000");
+    assert!(
+        !edited_base().ids().contains(&parts[1].id),
+        "a new id, never a deleted one"
+    );
     assert!(file.problems().is_empty(), "{:?}", file.problems());
 }
 
@@ -1281,5 +1288,36 @@ fn the_description_is_left_out_when_it_only_repeats_the_title() {
     assert_eq!(
         marker_title_and_description("Gate", " "),
         ("Gate".to_string(), None)
+    );
+}
+
+#[test]
+fn a_moved_last_part_gives_its_stretch_to_the_part_before_and_an_ai_edit_moves_too() {
+    let mut file = edited_base();
+    let moved = marker("c00000", By::Ai, 22.0, Some(30.0), "Three");
+    assert!(file.apply_edits([Edit::Set(moved.clone())]));
+    assert_eq!(
+        spans(file.parts.as_ref().unwrap()),
+        [("One", 0.0, 10.0), ("Two", 10.0, 30.0)]
+    );
+    assert!(file.moments.as_ref().unwrap().contains(&moved));
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn a_moved_only_part_leaves_no_parts_and_set_times_are_rounded_to_the_millisecond() {
+    let mut file = base(30.0);
+    file.parts = Some(vec![marker("a00000", By::Ai, 0.0, Some(30.0), "All")]);
+    assert!(file.apply_edits([Edit::Set(marker(
+        "a00000",
+        By::User,
+        0.0,
+        Some(15.00049),
+        "Half"
+    ))]));
+    assert_eq!(file.parts, Some(vec![]));
+    assert_eq!(
+        file.moments,
+        Some(vec![marker("a00000", By::User, 0.0, Some(15.0), "Half")])
     );
 }

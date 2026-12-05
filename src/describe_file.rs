@@ -171,8 +171,11 @@ impl Marker {
 /// [`DescribeFile::apply_edits`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Edit {
-    /// The item with this marker's id says what the marker says now (times, title, description,
-    /// colour, `by`). An id the file does not have is a new moment.
+    /// The item with this marker's id is replaced by it, whole: times, title, description,
+    /// colour, `by` and unknown fields. Start from the file's own item and change what the
+    /// person changed; a person's change makes it `by: user` (the caller sets that); a part that
+    /// was not moved keeps the file's times (it may hold a stretch its marker does not show).
+    /// An id the file does not have is a new moment; give it a free id from [`new_id`].
     Set(Marker),
     /// The item with this id is gone.
     Delete(String),
@@ -738,11 +741,13 @@ impl DescribeFile {
     ///
     /// - [`Edit::Set`] replaces the item with its id, which stays a part or a moment. A part
     ///   whose time changed (moved, resized, made a point; compared to the millisecond) leaves
-    ///   the parts and is a moment. An id the file does not have is added as a moment.
+    ///   the parts and is a moment; one whose time did not keeps the file's times exactly. An id
+    ///   the file does not have is added as a moment. Times are rounded to the millisecond.
     /// - [`Edit::Delete`] removes the part or moment with that id.
     /// - Parts never move: a stretch a part left goes to the AI part before it, else to the AI
     ///   part after it, else (a person's part on both sides) to a new AI part named like the part
-    ///   before it, so the parts still cover 0..`duration_s`.
+    ///   before it, so the parts still cover 0..`duration_s`. When no part is left (deleted or
+    ///   moved), `parts` is empty.
     /// - Parts and moments are sorted by start, then end; ids are kept (a new part gets a new
     ///   one).
     ///
@@ -755,7 +760,9 @@ impl DescribeFile {
         let mut deleted: HashSet<String> = HashSet::new();
         for edit in edits {
             match edit {
-                Edit::Set(marker) => {
+                Edit::Set(mut marker) => {
+                    marker.start_s = round_ms(marker.start_s);
+                    marker.end_s = marker.end_s.map(round_ms);
                     deleted.remove(&marker.id);
                     if !set.contains_key(&marker.id) {
                         order.push(marker.id.clone());
@@ -768,6 +775,10 @@ impl DescribeFile {
                 }
             }
         }
+        // Ids a new part must not take: every id of the file (deleted ones too) and every edit's.
+        let mut taken = self.ids();
+        taken.extend(set.keys().cloned());
+        taken.extend(deleted.iter().cloned());
         let mut left: Vec<Marker> = Vec::new();
         let mut placed: HashSet<String> = HashSet::new();
         if let Some(parts) = self.parts.take() {
@@ -786,7 +797,9 @@ impl DescribeFile {
                                 .end_s
                                 .is_some_and(|e| same_time(part.end_or_start(), e))
                         {
-                            kept.push(edited.clone());
+                            let mut edited = edited.clone();
+                            (edited.start_s, edited.end_s) = (part.start_s, part.end_s);
+                            kept.push(edited);
                         } else {
                             left.push(edited.clone());
                         }
@@ -794,8 +807,6 @@ impl DescribeFile {
                 }
             }
             sort_markers(&mut kept);
-            let mut taken = self.ids();
-            taken.extend(set.keys().cloned());
             self.parts = Some(if had_parts {
                 fill_gaps(kept, self.duration_s, &mut taken)
             } else {
@@ -1297,7 +1308,7 @@ fn same_time(a: f64, b: f64) -> bool {
 fn filler(start: f64, end: f64, parts: &[Marker]) -> Marker {
     let before = parts
         .iter()
-        .find(|p| (p.end_or_start() - start).abs() < 1e-6)
+        .find(|p| same_time(p.end_or_start(), start))
         .and_then(|p| p.title.clone())
         .map(|t| marker_title(&t, ""))
         .filter(|t| !t.is_empty())

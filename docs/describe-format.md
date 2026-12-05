@@ -177,8 +177,8 @@ where they keep them (the desktop app's file names and tag store), not here.
 - **An editor's edit** (`DescribeFile::apply_edits`): an item keeps its id and stays a part or a
   moment. A part that is moved, resized or made a point leaves the parts and becomes a moment. A
   stretch a part leaves (moved or deleted) goes to the AI part before it, else to the AI part
-  after it, else to a new AI part, so the parts still cover the clip; a user part never moves. A
-  new marker is a moment.
+  after it, else to a new AI part, so the parts still cover the clip; a user part never moves.
+  When no part is left, `parts` is empty. A new marker is a moment.
 - **Ids are never reused** within a file, even after their item is deleted.
 
 ## Who makes it
