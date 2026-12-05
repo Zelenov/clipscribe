@@ -1,4 +1,4 @@
-# NEXT
+# 0.23.0
 ## Added
 - Library: `DescribeFile::apply_edits` applies an editor's marker edits (`describe_file::Edit::Set` / `Delete`) to a description file by the format's rules: ids kept, a moved part becomes a moment, the parts still cover the clip, everything sorted (#78, for frename#666).
 - Library: `marker_title_and_description` gives a marker's title and its description, left out when it only repeats the title.
