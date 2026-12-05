@@ -9,6 +9,8 @@
 //! - [`DescribeFile::from_described`] makes one from a [`crate::Described`] run.
 //! - [`DescribeFile::merge_run`] puts a new run over an existing file: everything `by: user` is
 //!   kept, everything `by: ai` is replaced.
+//! - [`DescribeFile::apply_edits`] applies a person's marker edits ([`Edit`]): parts still
+//!   cover the clip, everything sorted, ids kept.
 //! - [`render_mentions`] shows `@pN` as a name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,7 +19,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::describe::{marker_title, Description, MomentsMode, MAX_TITLE_CHARS, MAX_TITLE_WORDS};
+use crate::describe::{
+    marker_title, marker_title_and_description, Description, MomentsMode, MAX_TITLE_CHARS,
+    MAX_TITLE_WORDS,
+};
 use crate::shots::{Shots, TransitionKind};
 use crate::tags::TagSuggestions;
 
@@ -160,6 +165,22 @@ impl Marker {
     pub fn end_or_start(&self) -> f64 {
         self.end_s.unwrap_or(self.start_s)
     }
+}
+
+/// One change a person made to the parts and moments of a file, for
+/// [`DescribeFile::apply_edits`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Edit {
+    /// The item with this marker's id is replaced by it, whole: times, title, description,
+    /// colour, `by` and unknown fields. Start from the file's own item and change what the
+    /// person changed; a person's change makes it `by: user` (the caller sets that); a part that
+    /// was not moved keeps the file's times (it may hold a stretch its marker does not show).
+    /// An id the file does not have is a new moment; give it a free id from [`new_id`]. An id
+    /// of a person, face or text is not a marker's: such a `Set` is left out.
+    Set(Marker),
+    /// The item with this id is gone.
+    Delete(String),
 }
 
 /// A person the text talks about.
@@ -310,14 +331,13 @@ impl DescribeFile {
                       text: &str| {
             let id = new_id(taken);
             taken.insert(id.clone());
-            let title = marker_title(title, text);
+            let (title, description) = marker_title_and_description(title, text);
             Marker {
                 id,
                 by: By::Ai,
                 start_s: round_ms(start_s),
                 end_s: end_s.map(round_ms),
-                description: (!text.trim().is_empty() && text.trim() != title)
-                    .then(|| plain(text.trim())),
+                description: description.map(|d| plain(&d)),
                 title: Some(title),
                 color: None,
                 extra: Extra::new(),
@@ -717,6 +737,119 @@ impl DescribeFile {
             fix(&mut marker.description);
         }
         out
+    }
+
+    /// A person's `edits` applied to the parts and moments, by the format's rules:
+    ///
+    /// - [`Edit::Set`] replaces the item with its id, which stays a part or a moment. A part
+    ///   whose time changed (moved, resized, made a point; compared to the millisecond) leaves
+    ///   the parts and is a moment; one whose time did not keeps the file's times exactly. An id
+    ///   the file does not have is added as a moment. Times are rounded to the millisecond (and
+    ///   compared so).
+    /// - [`Edit::Delete`] removes the part or moment with that id.
+    /// - Parts never move: a stretch a part left goes to the AI part before it, else to the AI
+    ///   part after it, else (a person's part on both sides) to a new AI part named like the part
+    ///   before it, so the parts still cover 0..`duration_s`. When no part is left (deleted or
+    ///   moved), `parts` is empty.
+    /// - Parts and moments are sorted by start, then end; ids are kept (a new part gets a new
+    ///   one).
+    ///
+    /// Later edits of one id win over earlier ones. Times are taken as given: the caller keeps
+    /// them inside 0..`duration_s`. Returns whether the file changed.
+    pub fn apply_edits(&mut self, edits: impl IntoIterator<Item = Edit>) -> bool {
+        let original = self.clone();
+        let mut set: HashMap<String, Marker> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut deleted: HashSet<String> = HashSet::new();
+        // A person's, face's or text's id is not a marker's: a Set of it is left out.
+        let markers: HashSet<&str> = self
+            .parts
+            .iter()
+            .chain(&self.moments)
+            .flatten()
+            .map(|m| m.id.as_str())
+            .collect();
+        let others: HashSet<String> = self
+            .ids()
+            .into_iter()
+            .filter(|id| !markers.contains(id.as_str()))
+            .collect();
+        for edit in edits {
+            match edit {
+                Edit::Set(mut marker) => {
+                    if others.contains(&marker.id) {
+                        continue;
+                    }
+                    marker.start_s = round_ms(marker.start_s);
+                    marker.end_s = marker.end_s.map(round_ms);
+                    deleted.remove(&marker.id);
+                    if !set.contains_key(&marker.id) {
+                        order.push(marker.id.clone());
+                    }
+                    set.insert(marker.id.clone(), marker);
+                }
+                Edit::Delete(id) => {
+                    set.remove(&id);
+                    order.retain(|o| *o != id);
+                    deleted.insert(id);
+                }
+            }
+        }
+        // Ids a new part must not take: every id of the file (deleted ones too) and every edit's.
+        let mut taken = self.ids();
+        taken.extend(set.keys().cloned());
+        taken.extend(deleted.iter().cloned());
+        let mut left: Vec<Marker> = Vec::new();
+        let mut placed: HashSet<String> = HashSet::new();
+        if let Some(parts) = self.parts.take() {
+            let mut kept = Vec::new();
+            for part in parts {
+                if deleted.contains(&part.id) {
+                    continue;
+                }
+                match set.get(&part.id) {
+                    None => kept.push(part),
+                    Some(edited) => {
+                        placed.insert(part.id.clone());
+                        // `edited` is rounded: compare with the file's times rounded alike.
+                        if round_ms(part.start_s) == edited.start_s
+                            && edited.end_s == Some(round_ms(part.end_or_start()))
+                        {
+                            let mut edited = edited.clone();
+                            (edited.start_s, edited.end_s) = (part.start_s, part.end_s);
+                            kept.push(edited);
+                        } else {
+                            left.push(edited.clone());
+                        }
+                    }
+                }
+            }
+            sort_markers(&mut kept);
+            self.parts = Some(fill_gaps(kept, self.duration_s, &mut taken));
+        }
+        if let Some(moments) = &mut self.moments {
+            moments.retain(|m| !deleted.contains(&m.id));
+            for moment in moments.iter_mut() {
+                if let Some(edited) = set.get(&moment.id) {
+                    placed.insert(moment.id.clone());
+                    *moment = edited.clone();
+                }
+            }
+        }
+        let added: Vec<Marker> = order
+            .iter()
+            .filter(|id| !placed.contains(*id))
+            .filter_map(|id| set.get(id).cloned())
+            .collect();
+        if !added.is_empty() || !left.is_empty() {
+            let moments = self.moments.get_or_insert_with(Vec::new);
+            moments.extend(left);
+            moments.extend(added);
+        }
+        if let Some(moments) = &mut self.moments {
+            sort_markers(moments);
+        }
+        *self != original
     }
 
     /// Bring everything kept from an older file inside `duration_s` (a new probe can measure a
@@ -1142,11 +1275,54 @@ fn cover(parts: Vec<Marker>, duration_s: f64, old_ai: &[&Marker]) -> Vec<Marker>
     covered
 }
 
+/// `parts` (sorted; they never overlap after an edit) with every stretch of 0..`duration_s` they
+/// leave uncovered given to the AI part before it, else to the AI part after it, else to a new
+/// AI part ([`filler`]) with an id not in `taken`. A person's part is never moved. No parts
+/// stay no parts.
+fn fill_gaps(mut parts: Vec<Marker>, duration_s: f64, taken: &mut HashSet<String>) -> Vec<Marker> {
+    // Every part deleted: none found, nothing to fill around.
+    if parts.is_empty() {
+        return parts;
+    }
+    let mut gaps = Vec::new();
+    let mut at = 0.0;
+    for (n, part) in parts.iter().enumerate() {
+        if part.start_s > at && !same_time(part.start_s, at) {
+            gaps.push((at, part.start_s, n.checked_sub(1), Some(n)));
+        }
+        at = f64::max(at, part.end_or_start());
+    }
+    if at < duration_s && !same_time(at, duration_s) {
+        gaps.push((at, duration_s, parts.len().checked_sub(1), None));
+    }
+    let mut fillers = Vec::new();
+    for (start, end, before, after) in gaps {
+        let ai = |n: Option<usize>| n.filter(|n| parts[*n].by == By::Ai);
+        if let Some(n) = ai(before) {
+            parts[n].end_s = Some(end);
+        } else if let Some(n) = ai(after) {
+            parts[n].start_s = start;
+        } else {
+            let mut part = filler(start, end, &parts);
+            fresh_id(&mut part.id, taken);
+            fillers.push(part);
+        }
+    }
+    parts.extend(fillers);
+    sort_markers(&mut parts);
+    parts
+}
+
+/// Whether two times are the same to the millisecond (the format's precision).
+fn same_time(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.0005
+}
+
 /// An AI part over `start..end`, named like the part ending there (or "Part" when none).
 fn filler(start: f64, end: f64, parts: &[Marker]) -> Marker {
     let before = parts
         .iter()
-        .find(|p| (p.end_or_start() - start).abs() < 1e-6)
+        .find(|p| same_time(p.end_or_start(), start))
         .and_then(|p| p.title.clone())
         .map(|t| marker_title(&t, ""))
         .filter(|t| !t.is_empty())

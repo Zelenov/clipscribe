@@ -1118,3 +1118,243 @@ fn a_pause_outside_the_video_or_out_of_order_is_a_problem() {
         "{problems}"
     );
 }
+
+/// Three AI parts over 0..30 and one point moment, for the `apply_edits` tests.
+fn edited_base() -> DescribeFile {
+    let mut file = base(30.0);
+    file.parts = Some(vec![
+        marker("a00000", By::Ai, 0.0, Some(10.0), "One"),
+        marker("b00000", By::Ai, 10.0, Some(20.0), "Two"),
+        marker("c00000", By::Ai, 20.0, Some(30.0), "Three"),
+    ]);
+    file.moments = Some(vec![marker("m00000", By::Ai, 5.0, None, "Gate")]);
+    file
+}
+
+#[test]
+fn a_renamed_part_stays_a_part_with_its_id_and_a_moment_takes_its_edit() {
+    let mut file = edited_base();
+    let mut part = marker("b00000", By::User, 10.0, Some(20.0), "Market");
+    part.color = Some("yellow".to_string());
+    let moment = marker("m00000", By::User, 6.0, None, "Gate opens");
+    assert!(file.apply_edits([Edit::Set(part.clone()), Edit::Set(moment.clone())]));
+    assert_eq!(file.parts.as_ref().unwrap()[1], part);
+    assert_eq!(file.moments, Some(vec![moment]));
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn nothing_changed_is_not_a_change() {
+    let mut file = edited_base();
+    let same = file.parts.as_ref().unwrap()[0].clone();
+    assert!(!file.apply_edits([Edit::Set(same)]));
+    assert!(!file.apply_edits([]));
+    assert!(!file.apply_edits([Edit::Delete("zzzzzz".to_string())]));
+    assert_eq!(file, edited_base());
+}
+
+#[test]
+fn a_moved_resized_or_pointed_part_becomes_a_moment_and_its_stretch_goes_to_the_ai_part_before() {
+    for (end_s, why) in [(Some(15.0), "resized"), (None, "made a point")] {
+        let mut file = edited_base();
+        let moved = marker("b00000", By::User, 10.0, end_s, "Two");
+        assert!(file.apply_edits([Edit::Set(moved.clone())]), "{why}");
+        assert_eq!(
+            spans(file.parts.as_ref().unwrap()),
+            [("One", 0.0, 20.0), ("Three", 20.0, 30.0)],
+            "{why}"
+        );
+        let moments = file.moments.as_ref().unwrap();
+        assert_eq!(moments.len(), 2, "{why}");
+        assert!(moments.contains(&moved), "{why}");
+        assert!(file.problems().is_empty(), "{why}: {:?}", file.problems());
+    }
+}
+
+#[test]
+fn a_time_off_by_less_than_a_millisecond_is_not_a_move() {
+    let mut file = edited_base();
+    let part = marker("b00000", By::User, 10.0004, Some(19.9996), "Market");
+    assert!(file.apply_edits([Edit::Set(part)]));
+    assert_eq!(
+        file.parts.as_ref().unwrap()[1],
+        marker("b00000", By::User, 10.0, Some(20.0), "Market"),
+        "the file's own times are kept"
+    );
+    assert_eq!(file.moments.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn a_deleted_first_part_goes_to_the_ai_part_after_it_and_a_deleted_moment_goes() {
+    let mut file = edited_base();
+    assert!(file.apply_edits([
+        Edit::Delete("a00000".to_string()),
+        Edit::Delete("m00000".to_string()),
+    ]));
+    assert_eq!(
+        spans(file.parts.as_ref().unwrap()),
+        [("Two", 0.0, 20.0), ("Three", 20.0, 30.0)]
+    );
+    assert_eq!(file.moments, Some(vec![]));
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn a_gap_between_two_peoples_parts_gets_a_new_ai_part_and_a_persons_part_never_moves() {
+    let mut file = edited_base();
+    let first = marker("a00000", By::User, 0.0, Some(10.0), "Mine");
+    let last = marker("c00000", By::User, 20.0, Some(30.0), "Also mine");
+    assert!(file.apply_edits([
+        Edit::Set(first.clone()),
+        Edit::Set(last.clone()),
+        Edit::Delete("b00000".to_string()),
+    ]));
+    let parts = file.parts.as_ref().unwrap();
+    assert_eq!(
+        spans(parts),
+        [
+            ("Mine", 0.0, 10.0),
+            ("Mine", 10.0, 20.0),
+            ("Also mine", 20.0, 30.0)
+        ]
+    );
+    assert_eq!((&parts[0], &parts[2]), (&first, &last));
+    assert_eq!(parts[1].by, By::Ai);
+    assert!(is_short_id(&parts[1].id));
+    assert!(
+        !edited_base().ids().contains(&parts[1].id),
+        "a new id, never a deleted one"
+    );
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn every_part_deleted_leaves_no_parts() {
+    let mut file = edited_base();
+    assert!(file.apply_edits(["a00000", "b00000", "c00000"].map(|id| Edit::Delete(id.into()))));
+    assert_eq!(file.parts, Some(vec![]));
+}
+
+#[test]
+fn a_new_id_is_a_moment_in_order_and_a_file_without_moments_gets_them() {
+    let mut file = edited_base();
+    file.moments = None;
+    let late = marker("x00000", By::User, 25.0, None, "Late");
+    let early = marker("y00000", By::User, 2.0, Some(4.0), "Early");
+    assert!(file.apply_edits([Edit::Set(late.clone()), Edit::Set(early.clone())]));
+    assert_eq!(file.moments, Some(vec![early, late]));
+    assert_eq!(file.parts, edited_base().parts);
+}
+
+#[test]
+fn the_last_edit_of_an_id_wins() {
+    let mut file = edited_base();
+    let renamed = marker("m00000", By::User, 5.0, None, "Renamed");
+    file.apply_edits([
+        Edit::Delete("m00000".to_string()),
+        Edit::Set(renamed.clone()),
+    ]);
+    assert_eq!(file.moments, Some(vec![renamed]));
+    let mut file = edited_base();
+    file.apply_edits([
+        Edit::Set(marker("m00000", By::User, 5.0, None, "Renamed")),
+        Edit::Delete("m00000".to_string()),
+    ]);
+    assert_eq!(file.moments, Some(vec![]));
+}
+
+#[test]
+fn a_file_with_parts_not_looked_for_gets_none_from_an_edit() {
+    let mut file = edited_base();
+    file.parts = None;
+    file.apply_edits([Edit::Delete("a00000".to_string())]);
+    assert_eq!(file.parts, None);
+}
+
+#[test]
+fn the_description_is_left_out_when_it_only_repeats_the_title() {
+    assert_eq!(
+        marker_title_and_description("Gate", "  Gate "),
+        ("Gate".to_string(), None)
+    );
+    assert_eq!(
+        marker_title_and_description("", "Gate opens"),
+        ("Gate opens".to_string(), None)
+    );
+    assert_eq!(
+        marker_title_and_description("Gate", " The gate opens. "),
+        ("Gate".to_string(), Some("The gate opens.".to_string()))
+    );
+    assert_eq!(
+        marker_title_and_description("Gate", " "),
+        ("Gate".to_string(), None)
+    );
+}
+
+#[test]
+fn a_moved_last_part_gives_its_stretch_to_the_part_before_and_an_ai_edit_moves_too() {
+    let mut file = edited_base();
+    let moved = marker("c00000", By::Ai, 22.0, Some(30.0), "Three");
+    assert!(file.apply_edits([Edit::Set(moved.clone())]));
+    assert_eq!(
+        spans(file.parts.as_ref().unwrap()),
+        [("One", 0.0, 10.0), ("Two", 10.0, 30.0)]
+    );
+    assert!(file.moments.as_ref().unwrap().contains(&moved));
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn a_moved_only_part_leaves_no_parts_and_set_times_are_rounded_to_the_millisecond() {
+    let mut file = base(30.0);
+    file.parts = Some(vec![marker("a00000", By::Ai, 0.0, Some(30.0), "All")]);
+    assert!(file.apply_edits([Edit::Set(marker(
+        "a00000",
+        By::User,
+        0.0,
+        Some(15.00049),
+        "Half"
+    ))]));
+    assert_eq!(file.parts, Some(vec![]));
+    assert_eq!(
+        file.moments,
+        Some(vec![marker("a00000", By::User, 0.0, Some(15.0), "Half")])
+    );
+}
+
+#[test]
+fn set_delete_set_of_a_new_id_adds_one_moment() {
+    let mut file = edited_base();
+    let new = marker("x00000", By::User, 3.0, None, "New");
+    file.apply_edits([
+        Edit::Set(new.clone()),
+        Edit::Delete("x00000".to_string()),
+        Edit::Set(new.clone()),
+    ]);
+    let moments = file.moments.as_ref().unwrap();
+    assert_eq!(moments.iter().filter(|m| m.id == "x00000").count(), 1);
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn a_renamed_part_with_sub_millisecond_file_times_stays_a_part() {
+    let mut file = base(30.0);
+    file.parts = Some(vec![
+        marker("a00000", By::Ai, 0.0, Some(10.0015), "One"),
+        marker("b00000", By::Ai, 10.0015, Some(30.0), "Two"),
+    ]);
+    let renamed = marker("b00000", By::User, 10.0015, Some(30.0), "Renamed");
+    assert!(file.apply_edits([Edit::Set(renamed)]));
+    let parts = file.parts.as_ref().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].title.as_deref(), Some("Renamed"));
+    assert_eq!(parts[1].start_s, 10.0015, "the file's own times are kept");
+}
+
+#[test]
+fn a_set_with_a_persons_id_is_left_out() {
+    let mut file = example();
+    let person = file.people.as_ref().unwrap()[0].id.clone();
+    assert!(!file.apply_edits([Edit::Set(marker(&person, By::User, 3.0, None, "X"))]));
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}

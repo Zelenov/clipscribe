@@ -179,7 +179,10 @@ assert!(file.problems().is_empty());
 `save_run` reads the frame size and cuts from the video (nothing more is sent) and merges with
 a file already there: what a person made or changed (`"by": "user"`, the In/Out) stays, the old
 run's items are replaced. `DescribeFile` parses and writes the file (keeping fields it does not
-know), `problems` lists the rules a file breaks, `merge_run` merges two runs, and
+know), `problems` lists the rules a file breaks, `merge_run` merges two runs, `apply_edits`
+applies an editor's marker edits (renamed, moved, added, deleted) by the format's rules,
+`marker_title_and_description` gives a marker's title and its description (left out when it
+only repeats the title), and
 `render_mentions` shows `@p1` as the person's name. Every `Segment` now has a `title` for its
 marker, and `Description::lang` says what language the text is in.
 
