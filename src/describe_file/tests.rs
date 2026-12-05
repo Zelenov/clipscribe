@@ -1321,3 +1321,40 @@ fn a_moved_only_part_leaves_no_parts_and_set_times_are_rounded_to_the_millisecon
         Some(vec![marker("a00000", By::User, 0.0, Some(15.0), "Half")])
     );
 }
+
+#[test]
+fn set_delete_set_of_a_new_id_adds_one_moment() {
+    let mut file = edited_base();
+    let new = marker("x00000", By::User, 3.0, None, "New");
+    file.apply_edits([
+        Edit::Set(new.clone()),
+        Edit::Delete("x00000".to_string()),
+        Edit::Set(new.clone()),
+    ]);
+    let moments = file.moments.as_ref().unwrap();
+    assert_eq!(moments.iter().filter(|m| m.id == "x00000").count(), 1);
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}
+
+#[test]
+fn a_renamed_part_with_sub_millisecond_file_times_stays_a_part() {
+    let mut file = base(30.0);
+    file.parts = Some(vec![
+        marker("a00000", By::Ai, 0.0, Some(10.0015), "One"),
+        marker("b00000", By::Ai, 10.0015, Some(30.0), "Two"),
+    ]);
+    let renamed = marker("b00000", By::User, 10.0015, Some(30.0), "Renamed");
+    assert!(file.apply_edits([Edit::Set(renamed)]));
+    let parts = file.parts.as_ref().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].title.as_deref(), Some("Renamed"));
+    assert_eq!(parts[1].start_s, 10.0015, "the file's own times are kept");
+}
+
+#[test]
+fn a_set_with_a_persons_id_is_left_out() {
+    let mut file = example();
+    let person = file.people.as_ref().unwrap()[0].id.clone();
+    assert!(!file.apply_edits([Edit::Set(marker(&person, By::User, 3.0, None, "X"))]));
+    assert!(file.problems().is_empty(), "{:?}", file.problems());
+}

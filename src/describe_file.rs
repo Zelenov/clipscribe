@@ -170,12 +170,14 @@ impl Marker {
 /// One change a person made to the parts and moments of a file, for
 /// [`DescribeFile::apply_edits`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Edit {
     /// The item with this marker's id is replaced by it, whole: times, title, description,
     /// colour, `by` and unknown fields. Start from the file's own item and change what the
     /// person changed; a person's change makes it `by: user` (the caller sets that); a part that
     /// was not moved keeps the file's times (it may hold a stretch its marker does not show).
-    /// An id the file does not have is a new moment; give it a free id from [`new_id`].
+    /// An id the file does not have is a new moment; give it a free id from [`new_id`]. An id
+    /// of a person, face or text is not a marker's: such a `Set` is left out.
     Set(Marker),
     /// The item with this id is gone.
     Delete(String),
@@ -742,7 +744,8 @@ impl DescribeFile {
     /// - [`Edit::Set`] replaces the item with its id, which stays a part or a moment. A part
     ///   whose time changed (moved, resized, made a point; compared to the millisecond) leaves
     ///   the parts and is a moment; one whose time did not keeps the file's times exactly. An id
-    ///   the file does not have is added as a moment. Times are rounded to the millisecond.
+    ///   the file does not have is added as a moment. Times are rounded to the millisecond (and
+    ///   compared so).
     /// - [`Edit::Delete`] removes the part or moment with that id.
     /// - Parts never move: a stretch a part left goes to the AI part before it, else to the AI
     ///   part after it, else (a person's part on both sides) to a new AI part named like the part
@@ -758,9 +761,25 @@ impl DescribeFile {
         let mut set: HashMap<String, Marker> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
         let mut deleted: HashSet<String> = HashSet::new();
+        // A person's, face's or text's id is not a marker's: a Set of it is left out.
+        let markers: HashSet<&str> = self
+            .parts
+            .iter()
+            .chain(&self.moments)
+            .flatten()
+            .map(|m| m.id.as_str())
+            .collect();
+        let others: HashSet<String> = self
+            .ids()
+            .into_iter()
+            .filter(|id| !markers.contains(id.as_str()))
+            .collect();
         for edit in edits {
             match edit {
                 Edit::Set(mut marker) => {
+                    if others.contains(&marker.id) {
+                        continue;
+                    }
                     marker.start_s = round_ms(marker.start_s);
                     marker.end_s = marker.end_s.map(round_ms);
                     deleted.remove(&marker.id);
@@ -771,6 +790,7 @@ impl DescribeFile {
                 }
                 Edit::Delete(id) => {
                     set.remove(&id);
+                    order.retain(|o| *o != id);
                     deleted.insert(id);
                 }
             }
@@ -782,7 +802,6 @@ impl DescribeFile {
         let mut left: Vec<Marker> = Vec::new();
         let mut placed: HashSet<String> = HashSet::new();
         if let Some(parts) = self.parts.take() {
-            let had_parts = !parts.is_empty();
             let mut kept = Vec::new();
             for part in parts {
                 if deleted.contains(&part.id) {
@@ -792,10 +811,9 @@ impl DescribeFile {
                     None => kept.push(part),
                     Some(edited) => {
                         placed.insert(part.id.clone());
-                        if same_time(part.start_s, edited.start_s)
-                            && edited
-                                .end_s
-                                .is_some_and(|e| same_time(part.end_or_start(), e))
+                        // `edited` is rounded: compare with the file's times rounded alike.
+                        if round_ms(part.start_s) == edited.start_s
+                            && edited.end_s == Some(round_ms(part.end_or_start()))
                         {
                             let mut edited = edited.clone();
                             (edited.start_s, edited.end_s) = (part.start_s, part.end_s);
@@ -807,11 +825,7 @@ impl DescribeFile {
                 }
             }
             sort_markers(&mut kept);
-            self.parts = Some(if had_parts {
-                fill_gaps(kept, self.duration_s, &mut taken)
-            } else {
-                kept
-            });
+            self.parts = Some(fill_gaps(kept, self.duration_s, &mut taken));
         }
         if let Some(moments) = &mut self.moments {
             moments.retain(|m| !deleted.contains(&m.id));

@@ -1596,7 +1596,8 @@ pub const MAX_TITLE_CHARS: usize = 40;
 pub const MAX_TITLE_WORDS: usize = 5;
 
 /// A marker's title ([`marker_title`]) and its description: `description` trimmed, left out
-/// when it is empty or only says the title again.
+/// when it is empty or only says the title again. `@pN` mentions in it are kept (see
+/// [`crate::describe_file::drop_unknown_mentions`]).
 pub fn marker_title_and_description(title: &str, description: &str) -> (String, Option<String>) {
     let title = marker_title(title, description);
     let description = description.trim();
